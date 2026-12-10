@@ -1,9 +1,18 @@
 # test_all_nodes.py
+import http.cookiejar
 import json
+import os
+import re
 import socket
+import sys
 import time
 import urllib.parse
 import urllib.request
+
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+SRC_DIR = os.path.join(ROOT_DIR, "src")
+if os.path.isdir(SRC_DIR) and SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
 
 from core.crypto_utils import (
     derive_farmer_keypair,
@@ -14,7 +23,7 @@ from core.crypto_utils import (
 from core.smart_contract import SmartContractERDK
 
 CANDIDATE_PORTS = [5001, 5002, 5003, 5004, 5005]
-WEB_URL = "http://127.0.0.1:8000"
+WEB_URL = os.environ.get("WEB_URL", "http://127.0.0.1:8000").rstrip("/")
 
 PRIV_KEMENTAN = load_private_key_from_hex("9f65291ab875df8c792637d2ce927d24dd38ea5cd56065b82f635cf4efd1648b")
 PRIV_PT_PUPUK = load_private_key_from_hex("b5d567cd91955704498f5a00142cc016a901e2b009fe35b6e893dc86e3932ad3")
@@ -169,18 +178,41 @@ def main():
     assert res_exp["status"] == "ERROR", "Tiket Oracle kedaluwarsa seharusnya ditolak!"
     print(f"  [OK] Serangan Tiket Kedaluwarsa Ditolak: {res_exp['error']}")
 
-    # 3B. Uji Positif: Penebusan Sah melalui Web Kios (memakai Oracle Biometrik resmi)
+    # 3B. Uji Positif: Penebusan Sah melalui Web Kios (RBAC Session + Client ECDSA + Liveness)
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+    login_data = urllib.parse.urlencode({"username": "kios01", "password": "kios123"}).encode("utf-8")
+    opener.open(urllib.request.Request(f"{WEB_URL}/login", data=login_data, method="POST"), timeout=5)
+
+    home_html = opener.open(f"{WEB_URL}/", timeout=5).read().decode("utf-8")
+    token_match = re.search(r'name="challenge_token"\s+value="([^"]+)"', home_html)
+    challenge_token = token_match.group(1) if token_match else ""
+
+    kuota_before = send_tcp(5001, {"action": "CEK_KUOTA", "pub_key": pub_a})
+    current_nonce = kuota_before.get("nonce", 0)
+    sisa_before = kuota_before.get("sisa_kuota_kg", 100)
+
+    ts_redeem = f"{time.time():.3f}"
+    sign_payload = f"{pub_a}:50:KIOS_PALU_01:{kode_karung}:{current_nonce}:{ts_redeem}"
+    sig_farmer_ok = sign_data_ecc(priv_a, sign_payload)
+    emb_128d = "FACEEMB1:" + ",".join(["0.08839"] * 128)
+
     form_data = urllib.parse.urlencode(
         {
             "nik": "7201001",
-            "pin": "123456",
-            "face_code": "FACE_FARMER_A_001",
+            "pub_key": pub_a,
+            "tx_timestamp": ts_redeem,
+            "farmer_signature": sig_farmer_ok,
+            "face_code": emb_128d,
+            "challenge_token": challenge_token,
+            "liveness_ok": "1",
             "kios_id": "KIOS_PALU_01",
             "kode_karung": kode_karung,
         }
     ).encode("utf-8")
     req = urllib.request.Request(f"{WEB_URL}/kios/tebus", data=form_data, method="POST")
-    with urllib.request.urlopen(req, timeout=5) as resp:
+    with opener.open(req, timeout=5) as resp:
         redirected_qs = urllib.parse.parse_qs(urllib.parse.urlparse(resp.geturl()).query)
         assert redirected_qs.get("type", ["success"])[0] == "success", f"Web Kios menolak penebusan: {redirected_qs}"
 
@@ -190,9 +222,12 @@ def main():
     for port, _ in nodes:
         kuota = send_tcp(port, {"action": "CEK_KUOTA", "pub_key": pub_a})
         krg = send_tcp(port, {"action": "CEK_KARUNG", "kode_karung": kode_karung})
-        assert kuota["sisa_kuota_kg"] == 50 and kuota["nonce"] == 1
+        assert kuota["sisa_kuota_kg"] == (sisa_before - 50) and kuota["nonce"] == (current_nonce + 1)
         assert krg["status_karung"] == "TERPAKAI" and krg["pemilik_pub_key"] == pub_a
-    print("  [OK] Penebusan 50 kg sah: sisa kuota=50 kg, nonce=1, karung=TERPAKAI di semua node.")
+    print(
+        f"  [OK] Penebusan 50 kg sah: sisa kuota={sisa_before - 50} kg, "
+        f"nonce={current_nonce + 1}, karung=TERPAKAI di semua node."
+    )
 
     # =========================================================================
     # TAHAP 4: ADMINISTRASI DINAS (UPDATE_KUOTA, KEY RECOVERY, SOFT-DELETE)
