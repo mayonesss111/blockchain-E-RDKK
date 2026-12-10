@@ -1,0 +1,34 @@
+services:
+  node_pt_pupuk:
+    build: ..
+    container_name: erdkk_node_pt_pupuk
+    environment:
+      - PORT=5001
+      - PUBLIC_ADDR=10.10.0.12:5001
+      - BOOTNODE=10.10.0.11:5001
+      - NODE_IDENTITY=VAL_PT_PUPUK
+      - MY_PRIV_KEY=b5d567cd91955704498f5a00142cc016a901e2b009fe35b6e893dc86e3932ad3
+      - DATA_DIR=/app/data
+    command: python -u src/node.py
+    ports:
+      - "5001:5001"
+    volumes:
+      - pupuk_data:/app/data
+
+  web_pt_pupuk:
+    build: ..
+    container_name: erdkk_web_pt_pupuk
+    environment:
+      - BLOCKCHAIN_NODE=node_pt_pupuk:5001
+      - WEB_ROLE=PT_PUPUK
+      - SIGNER_PRIV_KEY=b5d567cd91955704498f5a00142cc016a901e2b009fe35b6e893dc86e3932ad3
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_SERVICE_KEY=${SUPABASE_SERVICE_KEY}
+    command: python -u src/web_app.py
+    ports:
+      - "8000:8000"
+    depends_on:
+      - node_pt_pupuk
+
+volumes:
+  pupuk_data:

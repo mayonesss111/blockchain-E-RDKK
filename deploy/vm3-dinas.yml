@@ -1,0 +1,34 @@
+services:
+  node_dinas:
+    build: ..
+    container_name: erdkk_node_dinas
+    environment:
+      - PORT=5001
+      - PUBLIC_ADDR=10.10.0.13:5001
+      - BOOTNODE=10.10.0.11:5001
+      - NODE_IDENTITY=VAL_DINAS_PERTANIAN
+      - MY_PRIV_KEY=f8187f6c713edb73dafc094fd7be4784b56d929b0f0a31816b57501e5f541cc2
+      - DATA_DIR=/app/data
+    command: python -u src/node.py
+    ports:
+      - "5001:5001"
+    volumes:
+      - dinas_data:/app/data
+
+  web_dinas:
+    build: ..
+    container_name: erdkk_web_dinas
+    environment:
+      - BLOCKCHAIN_NODE=node_dinas:5001
+      - WEB_ROLE=DINAS
+      - SIGNER_PRIV_KEY=f8187f6c713edb73dafc094fd7be4784b56d929b0f0a31816b57501e5f541cc2
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_SERVICE_KEY=${SUPABASE_SERVICE_KEY}
+    command: python -u src/web_app.py
+    ports:
+      - "8000:8000"
+    depends_on:
+      - node_dinas
+
+volumes:
+  dinas_data:

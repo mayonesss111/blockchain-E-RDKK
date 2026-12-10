@@ -1,87 +1,76 @@
-# network.py
+# src/core/network.py
 import json
-import urllib.request
+import os
+import re
+import socket
 import threading
 import time
+from collections import defaultdict, deque
 
-from core.consensus import is_chain_valid
+MAX_PAYLOAD_BYTES = int(os.environ.get("P2P_MAX_PAYLOAD_BYTES", "65536"))  # 64 KB
+MAX_REQ_PER_MIN = int(os.environ.get("P2P_MAX_REQ_PER_MIN", "240"))
+MAX_PEERS = int(os.environ.get("P2P_MAX_PEERS", "32"))
+PEER_ADDR_RE = re.compile(r"^[a-zA-Z0-9\.\-]+:\d{2,5}$")
 
-def broadcast_block(block_dict, port, peers):
-    def _send():
-        for peer in peers:
-            try:
-                data = json.dumps(block_dict).encode("utf-8")
-                req = urllib.request.Request(f"http://{peer}/block", data=data, headers={"Content-Type": "application/json"}, method="POST")
-                urllib.request.urlopen(req, timeout=3)
-                print(f"[{port}] [CP10] Berhasil broadcast Block #{block_dict['index']} ke peer {peer}")
-            except Exception as e:
-                print(f"[{port}] [CP10] Gagal broadcast ke peer {peer}: {e}")
-    threading.Thread(target=_send).start()
 
-def broadcast_tx(tx_dict, peers):
-    def _send():
-        for peer in peers:
-            try:
-                data = json.dumps(tx_dict).encode("utf-8")
-                req = urllib.request.Request(f"http://{peer}/transactions/new", data=data, headers={"Content-Type": "application/json"}, method="POST")
-                urllib.request.urlopen(req, timeout=3)
-            except Exception:
-                pass
-    threading.Thread(target=_send).start()
+class PeerRateLimiter:
+    """Sliding-window rate limiter per IP untuk mencegah mempool flood & DoS pada port P2P."""
 
-def resolve_conflicts(chain, peers, validator_pub_keys_hex, slot_duration):
-    terpanjang = chain
-    berubah = False
-    for peer in peers:
-        try:
-            req = urllib.request.Request(f"http://{peer}/chain")
-            with urllib.request.urlopen(req, timeout=3) as res:
-                kandidat = json.loads(res.read().decode("utf-8"))["chain"]
-                if len(kandidat) > len(terpanjang) and is_chain_valid(kandidat, validator_pub_keys_hex, slot_duration):
-                    terpanjang = kandidat
-                    berubah = True
-        except Exception:
-            pass
-    if berubah:
-        chain[:] = terpanjang
-        print(f"[SYSTEM] Rantai berhasil diperbarui otomatis ke panjang baru: {len(chain)} blok.")
-        return True
-    return False
+    def __init__(self, max_per_min: int = MAX_REQ_PER_MIN):
+        self.max_per_min = max_per_min
+        self._hits: dict[str, deque] = defaultdict(deque)
+        self._lock = threading.Lock()
 
-def sync_mempool(local_mempool, peers):
-    """Menarik transaksi dari mempool peer yang aktif jika mempool lokal kosong."""
-    for peer in peers:
-        try:
-            req = urllib.request.Request(f"http://{peer}/mempool")
-            with urllib.request.urlopen(req, timeout=3) as res:
-                data = json.loads(res.read().decode("utf-8"))
-                peer_mempool = data.get("mempool", [])
-                for tx in peer_mempool:
-                    if tx not in local_mempool:
-                        local_mempool.append(tx)
-            if local_mempool:
-                break
-        except Exception:
-            pass
+    def allow(self, ip: str) -> bool:
+        if ip in ("127.0.0.1", "::1"):
+            return True
+        now = time.time()
+        cutoff = now - 60.0
+        with self._lock:
+            q = self._hits[ip]
+            while q and q[0] < cutoff:
+                q.popleft()
+            if len(q) >= self.max_per_min:
+                return False
+            q.append(now)
+            return True
 
-def background_sync_loop(chain, mempool, peers, pub_keys, slot_duration):
-    """Loop otomatis di latar belakang untuk menjaga chain dan mempool tetap update."""
-    def _sync_loop():
-        print("[SYSTEM] Background Sync Thread...")
-        while True:
-            try:
-                if peers:
-                    #1 Otomatis tarik transaksi dari mempool node tetangga jika lokal tertinggal
-                    sync_mempool(mempool, peers)
 
-                    #2 Otomatis cek apakah ada blok baru di node tetangga 
-                    resolve_conflicts(chain, peers, pub_keys, slot_duration)
+def is_valid_peer_addr(addr: str) -> bool:
+    addr = (addr or "").strip()
+    if not PEER_ADDR_RE.match(addr):
+        return False
+    _, port_s = addr.rsplit(":", 1)
+    port = int(port_s)
+    return 1 <= port <= 65535
 
-            except Exception as e:
-                print(f"[SYSTEM] Gagal melakukan background sync: {e}")
 
-            #Lakukan pengecekan otomatis setiap 5 detik
-            time.sleep(5)
-    
-    threading.Thread(target=_sync_loop, daemon=True).start()
-    
+def send_tcp_request(target_addr: str, payload: dict, timeout: float = 3.0) -> dict:
+    """Mengirim JSON request melalui TCP socket dengan batas payload aman."""
+    try:
+        host, port_str = target_addr.strip().rsplit(":", 1)
+        port = int(port_str)
+        raw = json.dumps(payload).encode("utf-8")
+        if len(raw) > MAX_PAYLOAD_BYTES:
+            return {"status": "ERROR", "error": "Payload melebihi batas ukuran P2P."}
+
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.sendall(raw)
+            sock.shutdown(socket.SHUT_WR)
+
+            chunks = []
+            total = 0
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_PAYLOAD_BYTES * 8:
+                    return {"status": "ERROR", "error": "Respons node melebihi batas ukuran."}
+                chunks.append(chunk)
+
+        if not chunks:
+            return {"status": "ERROR", "error": "Respons kosong dari node."}
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except Exception as e:
+        return {"status": "ERROR", "error": f"Koneksi ke {target_addr} gagal: {e}"}

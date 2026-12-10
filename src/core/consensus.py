@@ -1,114 +1,93 @@
-from core.block import Block, compute_merkle_root
-from core.state import compute_state_root
-from core.crypto_utils import get_public_key_from_hex
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
+# src/core/consensus.py
+import copy
 import time
 
-VALIDATORS_ORDER = ["VAL_KEMENTAN", "VAL_PT_PUPUK", "VAL_DINAS_PERTANIAN"]
-DIFFICULTY = 3
-MAX_FUTURE_DRIFT = 5
+from core.block import Block, compute_merkle_root
+from core.crypto_utils import get_public_key_from_hex, verify_signature_ecc
+from core.smart_contract import SmartContractERDK
+from core.state import compute_state_root, get_state_at_chain
 
-def get_expected_validator(next_index, prev_timestamp, slot_duration):
+
+def get_expected_validator(chain_context: list, block_index: int, prev_timestamp: float, slot_duration: int, current_ts: float = None):
+    """Menentukan giliran Round-Robin PoA dengan pengurutan alfabetis deterministik."""
+    state_before = get_state_at_chain(chain_context)
+    active_validators = sorted(SmartContractERDK.get_active_validators(state_before).keys())
+    if not active_validators:
+        return None
+
+    now = current_ts if current_ts is not None else time.time()
     if prev_timestamp == 0:
-        return VALIDATORS_ORDER[next_index % len(VALIDATORS_ORDER)]
+        skip_slots = 0
+    else:
+        elapsed = max(0.0, now - prev_timestamp)
+        skip_slots = int(elapsed // slot_duration)
 
-    elapsed = max(0, time.time() - prev_timestamp)
-    turn_offset = int(elapsed // slot_duration)
-    # Urutan bergeser secara alami dari indeks dasar penanda blok sebelumnya
-    validator_index = (next_index + turn_offset) % len(VALIDATORS_ORDER)
-    return VALIDATORS_ORDER[validator_index]
+    turn_idx = (block_index + skip_slots) % len(active_validators)
+    return active_validators[turn_idx]
 
-def get_validator_for_block(curr, prev, slot_duration):
-    if prev['timestamp'] == 0:
-        return VALIDATORS_ORDER[curr['index'] % len(VALIDATORS_ORDER)]
 
-    elapsed = curr['timestamp'] - prev['timestamp']
-    turn_offset = max(0, int(elapsed // slot_duration))
-    # PERBAIKAN: Rumus disinkronkan dengan penentuan expected_validator utama
-    validator_index = (curr['index'] + turn_offset) % len(VALIDATORS_ORDER)
-    return VALIDATORS_ORDER[validator_index]
-
-def is_chain_valid(chain, validator_pub_keys_hex, slot_duration):
-    if len(chain) == 0:
+def is_chain_valid(chain_data: list, slot_duration: int = 12) -> bool:
+    """Memverifikasi integritas rantai: Hash berantai, Merkle Root, State Root, Giliran PoA, dan Tanda Tangan ECDSA."""
+    if not chain_data:
         return False
-    
-    # Hitung batas minimal jeda giliran berdasarkan jumlah validator aktif
-    LIMIT_JEDA = 1
 
-    for i in range(1, len(chain)):
-        curr = chain[i]
-        prev = chain[i - 1]
+    genesis = chain_data[0]
+    if genesis.get("index") != 0 or genesis.get("previous_hash") != "0" * 64:
+        return False
 
-        start_check = max(0, i - LIMIT_JEDA)
-        for j in range(start_check, i):
-            if chain[j]['validator_id'] == curr['validator_id']:
-                print(f"[CP11] Block #{curr['index']} DITOLAK: Validator {curr['validator_id']} mencoba menerbitkan blok terlalu cepat / berturut-turut!")
-                return False
-        
-        # PERBAIKAN: Masukkan timestamp historis langsung ke konstruktor agar nilai hash konsisten
-        b_obj = Block(
-            index=curr['index'], 
-            transactions_data=curr['transactions_data'], 
-            validator_id=curr['validator_id'], 
-            previous_hash=curr['previous_hash'], 
-            nonce=curr['nonce'],
-            timestamp=curr['timestamp']
+    for i in range(1, len(chain_data)):
+        prev = chain_data[i - 1]
+        curr = chain_data[i]
+
+        prev_block = Block(
+            prev["index"], prev["transactions_data"], prev["validator_id"],
+            prev["previous_hash"], timestamp=prev["timestamp"]
         )
-        b_obj.merkle_root = curr['merkle_root']
-        b_obj.state_root = curr['state_root']
-        
-        prev_block_obj = Block(
-            index=prev['index'], 
-            transactions_data=prev['transactions_data'], 
-            validator_id=prev['validator_id'], 
-            previous_hash=prev['previous_hash'], 
-            nonce=prev['nonce'],
-            timestamp=prev['timestamp']
+        prev_block.merkle_root = prev["merkle_root"]
+        prev_block.state_root = prev["state_root"]
+        if curr.get("previous_hash") != prev_block.compute_hash():
+            return False
+
+        if curr.get("merkle_root") != compute_merkle_root(curr["transactions_data"]):
+            return False
+
+        if curr.get("state_root") != compute_state_root(chain_data[:i + 1]):
+            return False
+
+        state_before = get_state_at_chain(chain_data[:i])
+        active_vals = SmartContractERDK.get_active_validators(state_before)
+        val_id = curr.get("validator_id")
+        if val_id not in active_vals:
+            return False
+
+        if len(active_vals) > 1 and prev.get("validator_id") == val_id:
+            return False
+
+        expected_val = get_expected_validator(
+            chain_data[:i], curr["index"], prev["timestamp"], slot_duration, current_ts=curr["timestamp"]
         )
-        prev_block_obj.merkle_root = prev['merkle_root']
-        prev_block_obj.state_root = prev['state_root']
-        
-        if curr['previous_hash'] != prev_block_obj.compute_hash():
-            print(f"[CP11] Block #{curr['index']} DITOLAK: Previous hash tidak cocok!")
+        if val_id != expected_val:
             return False
 
-        if curr['timestamp'] < prev['timestamp']:
-                print(f"[CP11] Block #{curr['index']} DITOLAK: Timestamp mundur dari blok induk!")
-                return False
+        curr_block = Block(
+            curr["index"], curr["transactions_data"], curr["validator_id"],
+            curr["previous_hash"], timestamp=curr["timestamp"]
+        )
+        curr_block.merkle_root = curr["merkle_root"]
+        curr_block.state_root = curr["state_root"]
 
-        if curr['timestamp'] > time.time() + MAX_FUTURE_DRIFT:
-                print(f"[CP11] Block #{curr['index']} DITOLAK: Timestamp lebih dari {MAX_FUTURE_DRIFT}s di masa depan!")
-                return False
-        
-        expected_val = get_validator_for_block(curr, prev, slot_duration)
-        if curr['validator_id'] != expected_val:
-            print(f"[CP11] Block #{curr['index']} DITOLAK: Validator {curr['validator_id']} tidak sah pada slot ini!")
-            return False
-            
-        if curr['merkle_root'] != compute_merkle_root(curr['transactions_data']):
-            print(f"[CP11] Block #{curr['index']} DITOLAK: Merkle Root tidak valid!")
-            return False
-
-        if b_obj.compute_hash()[:DIFFICULTY] != '0' * DIFFICULTY:
-            print(f"[CP11] Block #{curr['index']} DITOLAK: Proof of Work tidak valid!")
-            return False
-
-        val_pub_hex = validator_pub_keys_hex.get(curr['validator_id'])
-        if not val_pub_hex:
-            return False
-            
-        val_pub_key = get_public_key_from_hex(val_pub_hex)
-        sig_val = bytes.fromhex(curr['signature_validator'])
         try:
-            val_pub_key.verify(sig_val, b_obj.compute_hash().encode('utf-8'), ec.ECDSA(hashes.SHA256()))
+            val_pub = get_public_key_from_hex(active_vals[val_id])
+            if not verify_signature_ecc(val_pub, curr_block.compute_hash(), curr.get("signature_validator", "")):
+                return False
         except Exception:
-            print(f"[CP11] Block #{curr['index']} DITOLAK: Tanda tangan validator tidak sah!")
             return False
-            
-    if chain[-1]['state_root'] != compute_state_root(chain):
-        print("[CP11] Validasi Gagal: State root akhir tidak cocok!")
-        return False
 
-    print("[CP8] Validasi Rantai: VALID (Semua hash dan previous_hash cocok).")
+        rolling_state = copy.deepcopy(state_before)
+        for tx in curr["transactions_data"]:
+            ok, _ = SmartContractERDK.validasi_aturan_bisnis(tx, rolling_state)
+            if not ok:
+                return False
+            rolling_state = SmartContractERDK.eksekusi_transaksi(tx, rolling_state)
+
     return True

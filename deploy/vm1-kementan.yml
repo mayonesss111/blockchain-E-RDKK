@@ -1,0 +1,34 @@
+services:
+  node_kementan:
+    build: ..
+    container_name: erdkk_node_kementan
+    environment:
+      - PORT=5001
+      - PUBLIC_ADDR=10.10.0.11:5001
+      - BOOTNODE=
+      - NODE_IDENTITY=VAL_KEMENTAN
+      - MY_PRIV_KEY=9f65291ab875df8c792637d2ce927d24dd38ea5cd56065b82f635cf4efd1648b
+      - DATA_DIR=/app/data
+    command: python -u src/node.py
+    ports:
+      - "5001:5001"
+    volumes:
+      - kementan_data:/app/data
+
+  web_kementan:
+    build: ..
+    container_name: erdkk_web_kementan
+    environment:
+      - BLOCKCHAIN_NODE=node_kementan:5001
+      - WEB_ROLE=KEMENTAN
+      - SIGNER_PRIV_KEY=9f65291ab875df8c792637d2ce927d24dd38ea5cd56065b82f635cf4efd1648b
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_SERVICE_KEY=${SUPABASE_SERVICE_KEY}
+    command: python -u src/web_app.py
+    ports:
+      - "8000:8000"
+    depends_on:
+      - node_kementan
+
+volumes:
+  kementan_data:

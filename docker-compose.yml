@@ -1,31 +1,90 @@
 services:
-  node1:
+  val_kementan:
     build: .
-    container_name: node1
-    command: ["python", "node.py", "5000", "node2:5000,node3:5000"]
+    container_name: erdkk_val_kementan
+    environment:
+      - MY_PRIV_KEY=9f65291ab875df8c792637d2ce927d24dd38ea5cd56065b82f635cf4efd1648b
+      - DATA_DIR=/app/data
+    command: python -u src/node.py 5001 val_pt_pupuk:5002,val_dinas:5003 VAL_KEMENTAN VALIDATOR --auto-seal
     ports:
-      - "5001:5000"
+      - "5001:5001"
+    volumes:
+      - kementan_data:/app/data
     networks:
-      - blockchain-net
+      - erdkk_net
 
-  node2:
+  val_pt_pupuk:
     build: .
-    container_name: node2
-    command: ["python", "node.py", "5000", "node1:5000,node3:5000"]
+    container_name: erdkk_val_pt_pupuk
+    environment:
+      - MY_PRIV_KEY=b5d567cd91955704498f5a00142cc016a901e2b009fe35b6e893dc86e3932ad3
+      - DATA_DIR=/app/data
+    command: python -u src/node.py 5002 val_kementan:5001,val_dinas:5003 VAL_PT_PUPUK VALIDATOR --auto-seal
     ports:
-      - "5002:5000"
+      - "5002:5002"
+    volumes:
+      - pupuk_data:/app/data
     networks:
-      - blockchain-net
+      - erdkk_net
 
-  node3:
+  val_dinas:
     build: .
-    container_name: node3
-    command: ["python", "node.py", "5000", "node1:5000,node2:5000"]
+    container_name: erdkk_val_dinas
+    environment:
+      - MY_PRIV_KEY=f8187f6c713edb73dafc094fd7be4784b56d929b0f0a31816b57501e5f541cc2
+      - DATA_DIR=/app/data
+    command: python -u src/node.py 5003 val_kementan:5001,val_pt_pupuk:5002 VAL_DINAS_PERTANIAN VALIDATOR --auto-seal
     ports:
-      - "5003:5000"
+      - "5003:5003"
+    volumes:
+      - dinas_data:/app/data
     networks:
-      - blockchain-net
+      - erdkk_net
+
+  node_bpk:
+    build: .
+    container_name: erdkk_observer_bpk
+    environment:
+      - DATA_DIR=/app/data
+    command: python -u src/node.py 5004 val_kementan:5001,val_pt_pupuk:5002,val_dinas:5003 NODE_BPK OBSERVER
+    ports:
+      - "5004:5004"
+    volumes:
+      - bpk_data:/app/data
+    networks:
+      - erdkk_net
+
+  web_crud:
+    build: .
+    container_name: erdkk_web_crud
+    environment:
+      - BLOCKCHAIN_NODE=node_bpk:5004
+      - WEB_ROLE=ALL
+      - KEMENTAN_PRIV_KEY=9f65291ab875df8c792637d2ce927d24dd38ea5cd56065b82f635cf4efd1648b
+      - PUPUK_PRIV_KEY=b5d567cd91955704498f5a00142cc016a901e2b009fe35b6e893dc86e3932ad3
+      - DINAS_PRIV_KEY=f8187f6c713edb73dafc094fd7be4784b56d929b0f0a31816b57501e5f541cc2
+      - ORACLE_PRIV_KEY=4023b722b1ab232db485f0942abf76d0ebdc534be584cc5dec9b5d042c9fa84b
+      - OFFCHAIN_DB_PATH=/app/data/erdkk_offchain.db
+    command: python -u src/web_app.py
+    ports:
+      - "8000:8000"
+    volumes:
+      - erdkk_data:/app/data
+    depends_on:
+      - val_kementan
+      - val_pt_pupuk
+      - val_dinas
+      - node_bpk
+    networks:
+      - erdkk_net
+
+volumes:
+  kementan_data:
+  pupuk_data:
+  dinas_data:
+  bpk_data:
+  erdkk_data:
 
 networks:
-  blockchain-net:
+  erdkk_net:
     driver: bridge

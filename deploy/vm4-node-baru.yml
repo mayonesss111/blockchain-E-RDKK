@@ -1,0 +1,35 @@
+services:
+  node_vm4:
+    build: ..
+    container_name: erdkk_node_vm4
+    environment:
+      - PORT=5001
+      - PUBLIC_ADDR=10.10.0.14:5001
+      - BOOTNODE=10.10.0.11:5001
+      - NODE_IDENTITY=NODE_VM4
+      - MY_PRIV_KEY=
+      - DATA_DIR=/app/data
+    command: python -u src/node.py
+    ports:
+      - "5001:5001"
+    volumes:
+      - vm4_data:/app/data
+
+  web_vm4:
+    build: ..
+    container_name: erdkk_web_vm4
+    environment:
+      - BLOCKCHAIN_NODE=node_vm4:5001
+      - WEB_ROLE=DISTRIBUTOR
+      - SIGNER_PRIV_KEY=
+      - ORACLE_PRIV_KEY=${ORACLE_PRIV_KEY}
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_SERVICE_KEY=${SUPABASE_SERVICE_KEY}
+    command: python -u src/web_app.py
+    ports:
+      - "8000:8000"
+    depends_on:
+      - node_vm4
+
+volumes:
+  vm4_data:
