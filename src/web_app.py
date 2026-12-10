@@ -636,10 +636,26 @@ def render_page(session: dict | None, msg: str = "", msg_type: str = "success") 
 
     tamper_card_html = """
         <div class="card">
-            <h3>7. Uji Keamanan Integritas Rantai (Tamper Detection)</h3>
-            <p style="font-size:13px; color:#475569; margin-top:0">Uji deteksi manipulasi dengan menyuntikkan perubahan nominal ilegal ke Blok #1:</p>
+            <h3>7. Uji Keamanan Integritas Rantai</h3>
+            <p style="font-size:13px; color:#475569; margin-top:0">
+                Uji deteksi manipulasi pada blok lama.
+            </p>
             <form method="POST" action="/tamper-demo">
-                <button class="btn" type="submit" style="background:#dc2626">Jalankan Simulasi Serangan Tampering Blok</button>
+                <button class="btn" type="submit" style="background:#dc2626">
+                    Jalankan Simulasi Tampering
+                </button>
+            </form>
+
+            <hr style="margin:16px 0; border:0; border-top:1px solid #cbd5e1">
+
+            <h3>8. Verifikasi Chain</h3>
+            <p style="font-size:13px; color:#475569; margin-top:0">
+                Periksa hash, tanda tangan, transaksi, dan state pada seluruh blok.
+            </p>
+            <form method="POST" action="/chain/verify">
+                <button class="btn" type="submit">
+                    Verifikasi Chain
+                </button>
             </form>
         </div>
     """
@@ -720,7 +736,7 @@ def render_page(session: dict | None, msg: str = "", msg_type: str = "success") 
     <div class="grid-2">{karung_section_html}{tamper_card_html}</div>
 
     <div class="card">
-        <h3>8. Blockchain Explorer (SQLite WAL Ledger Terdistribusi)</h3>
+        <h3>9. Blockchain Explorer (SQLite WAL Ledger Terdistribusi)</h3>
         {blocks_html}
     </div>
 </div>
@@ -1445,6 +1461,35 @@ class WebCRUDHandler(BaseHTTPRequestHandler):
                 if terkirim == 0:
                     return self._redirect(f"Gagal distribusi karung: {gagal_msg}", "error")
                 return self._redirect(f"{terkirim}/{len(daftar_kode)} karung tercatat dikirim ke {kios}!")
+
+            elif self.path == "/chain/verify":
+                res = send_tcp_request(
+                    NODE_ADDR,
+                    {"action": "VERIFY_CHAIN"},
+                )
+
+                if res.get("status") != "OK":
+                    return self._redirect(
+                        res.get("error", "Gagal memverifikasi chain."),
+                        "error",
+                    )
+
+                if res.get("valid"):
+                    return self._redirect(
+                        res.get("message", "Seluruh chain valid."),
+                        "success",
+                    )
+
+                index = res.get("index")
+                message = res.get("message", "Chain tidak valid.")
+
+                if index is None:
+                    return self._redirect(message, "error")
+
+                return self._redirect(
+                    f"Chain tidak valid pada blok #{index}: {message}",
+                    "error",
+                )
 
             elif self.path == "/tamper-demo":
                 res = send_tcp_request(NODE_ADDR, {"action": "TAMPER_TEST"})

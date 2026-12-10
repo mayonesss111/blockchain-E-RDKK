@@ -45,10 +45,14 @@ class SmartContractERDK:
         return val.get("pub_key")
 
     @staticmethod
-    def validasi_dan_eksekusi(tx: dict, current_state: dict) -> tuple[bool, str, dict]:
+    def validasi_dan_eksekusi(
+        tx: dict,
+        current_state: dict,
+        validation_time: float | None = None,
+    ) -> tuple[bool, str, dict]:
         state = copy.deepcopy(current_state)
         tipe = tx.get("tipe", "")
-        now = time.time()
+        now = time.time() if validation_time is None else float(validation_time)
 
         # ------------------------------------------------------------------
         # 1. PENEBUSAN PUPUK DI KIOS (TEBUS_PUPUK)

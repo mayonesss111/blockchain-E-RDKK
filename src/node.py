@@ -251,6 +251,90 @@ class PoABlockchainNode:
                     state = next_state
         return state
 
+    def verifikasi_rantai(self) -> tuple[bool, int | None, str]:
+        """Memeriksa integritas salinan chain tanpa mengubah ledger node."""
+        with self.lock:
+            chain = json.loads(json.dumps(self.chain))
+
+        if not chain:
+            return False, None, "Chain kosong."
+
+        expected_genesis, state = self._buat_genesis()
+
+        # Genesis harus sama dengan genesis yang dikonfigurasi pada node.
+        try:
+            genesis = chain[0]
+            if genesis.get("index") != 0:
+                return False, 0, "Indeks Genesis tidak valid."
+            if genesis.get("previous_hash") != "0" * 64:
+                return False, 0, "Previous hash Genesis tidak valid."
+            if genesis.get("hash") != expected_genesis.get("hash"):
+                return False, 0, "Genesis berbeda dari Genesis node ini."
+            if hitung_hash_blok(genesis) != genesis.get("hash"):
+                return False, 0, "Hash Genesis tidak valid."
+            if genesis.get("merkle_root") != hitung_merkle_tx(genesis.get("transactions_data", [])):
+                return False, 0, "Merkle root Genesis tidak valid."
+            if genesis.get("state_root") != hitung_state_root(state):
+                return False, 0, "State root Genesis tidak valid."
+        except Exception as exc:
+            return False, 0, f"Genesis tidak dapat diverifikasi: {exc}"
+
+        # Replay transaksi setiap blok ke state lokal, tanpa menyentuh state node.
+        for index in range(1, len(chain)):
+            block = chain[index]
+            previous = chain[index - 1]
+
+            try:
+                if block.get("index") != index:
+                    return False, index, "Indeks blok tidak berurutan."
+
+                if block.get("previous_hash") != previous.get("hash"):
+                    return False, index, "Previous hash tidak cocok."
+
+                transactions = block.get("transactions_data", [])
+                if not isinstance(transactions, list):
+                    return False, index, "Format transaksi pada blok tidak valid."
+
+                if block.get("merkle_root") != hitung_merkle_tx(transactions):
+                    return False, index, "Merkle root tidak cocok dengan transaksi."
+
+                if hitung_hash_blok(block) != block.get("hash"):
+                    return False, index, "Hash blok tidak valid."
+
+                validator_id = block.get("validator_id", "")
+                validator = state.get("validators", {}).get(validator_id)
+                if not validator or validator.get("status") != "ACTIVE":
+                    return False, index, f"Validator {validator_id} tidak aktif atau tidak dikenal."
+
+                if not verify_signature_ecc(
+                    validator.get("pub_key", ""),
+                    block.get("hash", ""),
+                    block.get("signature", ""),
+                ):
+                    return False, index, "Tanda tangan validator tidak valid."
+
+                block_time = float(block.get("timestamp", 0))
+                if block_time <= 0:
+                    return False, index, "Timestamp blok tidak valid."
+
+                for tx in transactions:
+                    ok, reason, next_state = SmartContractERDK.validasi_dan_eksekusi(
+                        tx,
+                        state,
+                        validation_time=block_time,
+                    )
+                    if not ok:
+                        return False, index, f"Transaksi blok tidak valid: {reason}"
+                    state = next_state
+
+                if hitung_state_root(state) != block.get("state_root"):
+                    return False, index, "State root tidak cocok."
+
+            except Exception as exc:
+                return False, index, f"Blok tidak dapat diverifikasi: {exc}"
+
+        return True, None, "Seluruh chain valid."
+
     def get_active_validator_id(self) -> str | None:
         if not self.pub_key_hex:
             return None
@@ -493,6 +577,15 @@ class PoABlockchainNode:
 
     def handle_request(self, req: dict, client_ip: str = "") -> dict:
         action = req.get("action", "")
+        if action == "VERIFY_CHAIN":
+            valid, index, reason = self.verifikasi_rantai()
+            return {
+                "status": "OK",
+                "valid": valid,
+                "index": index,
+                "message": reason,
+            }
+
         if action == "REGISTER_PEER":
             with self.lock:
                 peer_addr = req.get("peer_addr", "").strip()
