@@ -8,12 +8,14 @@ import re
 import time
 import urllib.parse
 from datetime import datetime
-from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from flask import Flask, jsonify, make_response, redirect, request
 
 from core.crypto_utils import load_private_key_from_hex, sign_data_ecc
 from core.network import send_tcp_request
 from offchain_db import OffChainDatabase
+
+app = Flask(__name__)
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_DATA_DIR = (
@@ -33,15 +35,21 @@ PUPUK_PRIV_HEX = os.environ.get("PUPUK_PRIV_KEY", "").strip()
 DINAS_PRIV_HEX = os.environ.get("DINAS_PRIV_KEY", "").strip()
 KIOS_PRIV_HEX = (os.environ.get("KIOS_PRIV_KEY", "") or os.environ.get("ORACLE_PRIV_KEY", "")).strip()
 
-SESSION_SECRET = os.environ.get("SESSION_SECRET", "ERDKK_PORTAL_SESSION_SECRET_2026").encode("utf-8")
+_SESSION_RAW = os.environ.get("SESSION_SECRET", "").strip()
+if not _SESSION_RAW:
+    raise RuntimeError(
+        "Environment variable SESSION_SECRET belum disetel. "
+        "Jalankan 'python src/keygen.py --env > .env' terlebih dahulu."
+    )
+SESSION_SECRET = _SESSION_RAW.encode("utf-8")
 SESSION_TTL_SEC = 8 * 3600
 
 PORTAL_ACCOUNTS = {
-    "admin": {"password": os.environ.get("ADMIN_PASS", "admin123"), "role": "ALL", "label": "Administrator Konsorsium"},
-    "dinas": {"password": os.environ.get("DINAS_PASS", "dinas123"), "role": "DINAS", "label": "Operator Dinas Pertanian"},
-    "kementan": {"password": os.environ.get("KEMENTAN_PASS", "kementan123"), "role": "KEMENTAN", "label": "Validator Kementerian Pertanian"},
-    "pupuk": {"password": os.environ.get("PUPUK_PASS", "pupuk123"), "role": "PT_PUPUK", "label": "Produsen PT Pupuk Indonesia"},
-    "kios01": {"password": os.environ.get("KIOS_PASS", "kios123"), "role": "DISTRIBUTOR", "label": "Operator Kios Penyalur"},
+    "admin": {"password": os.environ.get("ADMIN_PASS", "").strip(), "role": "ALL", "label": "Administrator Konsorsium"},
+    "dinas": {"password": os.environ.get("DINAS_PASS", "").strip(), "role": "DINAS", "label": "Operator Dinas Pertanian"},
+    "kementan": {"password": os.environ.get("KEMENTAN_PASS", "").strip(), "role": "KEMENTAN", "label": "Validator Kementerian Pertanian"},
+    "pupuk": {"password": os.environ.get("PUPUK_PASS", "").strip(), "role": "PT_PUPUK", "label": "Produsen PT Pupuk Indonesia"},
+    "kios01": {"password": os.environ.get("KIOS_PASS", "").strip(), "role": "DISTRIBUTOR", "label": "Operator Kios Penyalur"},
 }
 
 ROLE_DEFAULT_VALIDATOR_ID = {
@@ -77,22 +85,17 @@ def esc(val) -> str:
     return html.escape(str(val))
 
 
-def create_session_cookie(username: str, role: str) -> str:
+def build_session_token(username: str, role: str) -> str:
     exp = int(time.time() + SESSION_TTL_SEC)
     payload = f"{username}:{role}:{exp}"
     sig = hmac.new(SESSION_SECRET, payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
-    token = f"{payload}:{sig}"
-    return f"erdkk_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_SEC}"
+    return f"{payload}:{sig}"
 
 
-def verify_session_cookie(cookie_header: str) -> dict | None:
-    if not cookie_header:
+def current_session() -> dict | None:
+    raw = request.cookies.get("erdkk_session", "")
+    if not raw:
         return None
-    cookie = SimpleCookie()
-    cookie.load(cookie_header)
-    if "erdkk_session" not in cookie:
-        return None
-    raw = cookie["erdkk_session"].value
     parts = raw.split(":")
     if len(parts) != 4:
         return None
@@ -107,6 +110,22 @@ def verify_session_cookie(cookie_header: str) -> dict | None:
         return None
     acct = PORTAL_ACCOUNTS.get(username, {})
     return {"username": username, "role": role, "label": acct.get("label", username)}
+
+
+def redirect_with_msg(msg: str, msg_type: str = "success", set_token: str | None = None, clear_cookie: bool = False):
+    q = urllib.parse.urlencode({"msg": msg, "type": msg_type})
+    resp = make_response(redirect(f"/?{q}", code=303))
+    if set_token is not None:
+        resp.set_cookie("erdkk_session", set_token, max_age=SESSION_TTL_SEC, httponly=True, samesite="Strict", path="/")
+    if clear_cookie:
+        resp.set_cookie("erdkk_session", "", max_age=0, httponly=True, samesite="Strict", path="/")
+    return resp
+
+
+def get_form_data() -> dict:
+    if request.is_json:
+        return request.get_json(silent=True) or {}
+    return {k: v for k, v in request.form.items()}
 
 
 def has_permission(session: dict | None, allowed_roles: tuple[str, ...]) -> bool:
@@ -154,6 +173,10 @@ def deskripsi_transaksi(tx: dict) -> tuple[str, str]:
     tipe = tx.get("tipe", "TEBUS_PUPUK")
     aktor = tx.get("aktor")
 
+    if tipe == "REGISTER_PETANI":
+        return aktor or f"Pendaftaran: {tx.get('nama', '')}", f"Registrasi petani {tx.get('nama')} ({tx.get('id_lahan')}, kuota awal {tx.get('kuota_awal_kg')} kg)"
+    if tipe == "APPROVE_PETANI":
+        return aktor or "Validator: Dinas Pertanian", f"Setujui petani {tx.get('nama_petani', tx.get('pub_key', '')[:14])} & kunci Merkle Root"
     if tipe == "TEBUS_PUPUK":
         nama = aktor or f"Petani: {tx.get('nama_petani', tx.get('public_key_petani_hex', '')[:16] + '...')}"
         karung = ", ".join(tx.get("kode_karung_list", []))
@@ -164,7 +187,9 @@ def deskripsi_transaksi(tx: dict) -> tuple[str, str]:
     if tipe == "UPDATE_MERKLE_ROOT":
         return aktor or "Validator: Dinas Pertanian", f"Sinkronisasi Merkle Root e-RDKK ({tx.get('new_merkle_root', '')[:16]}...)"
     if tipe == "UPDATE_KUOTA_PETANI":
-        return aktor or "Validator: Dinas Pertanian", f"Ubah kuota {tx.get('nama_petani', tx.get('pub_key', '')[:14])} menjadi {tx.get('kuota_baru_kg')} kg"
+        lama = tx.get("kuota_lama_kg", "?")
+        baru = tx.get("kuota_baru_kg", "?")
+        return aktor or "Validator: Dinas Pertanian", f"Ubah kuota {tx.get('nama_petani', tx.get('pub_key', '')[:14])}: {lama} kg → {baru} kg"
     if tipe == "UPDATE_FARMER_KEY":
         return aktor or "Validator: Dinas Pertanian", f"Pemulihan Kunci / PIN {tx.get('nama_petani', '')} ke PubKey baru"
     if tipe == "NONAKTIFKAN_PETANI":
@@ -180,32 +205,478 @@ def deskripsi_transaksi(tx: dict) -> tuple[str, str]:
     return aktor or "Sistem", tipe
 
 
+def kirim_merkle_root_onchain(new_root: str, aktor_label: str, approved_pubs: list[str] | None = None) -> tuple[bool, str]:
+    dinas_hex = get_dinas_priv_hex()
+    if not dinas_hex:
+        return False, "Private key Dinas Pertanian tidak tersedia di server ini."
+    ts = time.time()
+    dinas_priv = load_private_key_from_hex(dinas_hex)
+    sig = sign_data_ecc(dinas_priv, f"MERKLE:{new_root}:{ts}")
+    del dinas_priv
+
+    tx = {
+        "tipe": "UPDATE_MERKLE_ROOT",
+        "aktor": aktor_label,
+        "validator_pengirim": "VAL_DINAS_PERTANIAN",
+        "new_merkle_root": new_root,
+        "approved_pub_keys": approved_pubs or [],
+        "total_kuota_terdaftar_kg": DB.total_kuota_disetujui(),
+        "timestamp": ts,
+        "signature": sig,
+    }
+    node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
+    if node_res.get("status") != "OK":
+        return False, node_res.get("error", "Gagal kirim TX UPDATE_MERKLE_ROOT")
+    return True, new_root
+
+
 def render_face_scanner_widget(prefix: str, label_btn: str, challenge_token: str, multi_sample: bool = False) -> str:
     sample_flag = "true" if multi_sample else "false"
     return f"""
-    <div style="border:1px solid #cbd5e1; background:#f8fafc; border-radius:8px; padding:12px; margin-bottom:12px">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px">
-            <strong style="font-size:13px; color:#0f172a">AI Face Biometrics + Active Liveness Check</strong>
-            <span id="{prefix}_status" style="font-size:11px; font-weight:700; color:#b45309; background:#fef3c7; padding:2px 8px; border-radius:10px">Belum Dipindai</span>
+    <div class="scanner">
+        <div class="scanner__head">
+            <span class="scanner__label">Biometrik Wajah + Liveness</span>
+            <span class="scanner__badge" id="{prefix}_status">Belum dipindai</span>
         </div>
-        <div style="font-size:11px; color:#475569; margin-bottom:8px">
-            Instruksi Liveness: Pastikan <strong>hanya 1 wajah</strong> di depan kamera, lalu saat menekan Scan <strong>gerakkan kepala sedikit ke kiri/kanan</strong>.
+        <div class="scanner__hint">
+            Pastikan hanya <strong>1 wajah</strong> di depan kamera. Saat menekan Scan,
+            gerakkan kepala sedikit ke kiri/kanan agar sistem mendeteksi liveness.
         </div>
-        <div style="position:relative; width:100%; max-width:340px; margin:0 auto 8px auto; background:#0f172a; border-radius:8px; overflow:hidden; aspect-ratio:4/3">
-            <video id="{prefix}_video" autoplay playsinline muted style="width:100%; height:100%; object-fit:cover; transform:scaleX(-1)"></video>
-            <canvas id="{prefix}_overlay" style="position:absolute; inset:0; width:100%; height:100%; transform:scaleX(-1); pointer-events:none"></canvas>
+        <div class="scanner__video-wrap">
+            <video class="scanner__video" id="{prefix}_video" autoplay playsinline muted></video>
+            <canvas class="scanner__overlay" id="{prefix}_overlay"></canvas>
         </div>
-        <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px">
-            <button type="button" onclick="startFaceCam('{prefix}')" style="flex:1; background:#334155; color:white; border:none; padding:7px 10px; border-radius:6px; font-size:12px; font-weight:600; cursor:pointer">1. Buka Kamera</button>
-            <button type="button" onclick="captureFaceWithLiveness('{prefix}', {sample_flag})" style="flex:1; background:#0284c7; color:white; border:none; padding:7px 10px; border-radius:6px; font-size:12px; font-weight:600; cursor:pointer">2. {esc(label_btn)}</button>
+        <div class="scanner__actions">
+            <button type="button" class="btn btn--secondary btn--sm" onclick="startFaceCam('{prefix}')">1. Buka Kamera</button>
+            <button type="button" class="btn btn--primary btn--sm" onclick="captureFaceWithLiveness('{prefix}', {sample_flag})">2. {esc(label_btn)}</button>
         </div>
         <input type="hidden" name="challenge_token" value="{esc(challenge_token)}">
         <input type="hidden" id="{prefix}_liveness_ok" name="liveness_ok" value="0">
-        <input type="text" id="{prefix}_face_code" name="face_code" placeholder="Otomatis terisi FACEEMB1:... setelah liveness &amp; wajah lolos" required readonly style="background:#e2e8f0; font-family:monospace; font-size:11px; margin-bottom:0">
+        <input type="text" id="{prefix}_face_code" name="face_code" class="input--readonly"
+               placeholder="Terisi otomatis setelah liveness lolos" readonly required>
     </div>
     """
 
 
+# ========================= CSS =========================
+_UI_CSS = """
+:root{
+  --bg:#fafafa; --panel:#ffffff;
+  --border:#e5e5e5; --border-strong:#d4d4d4;
+  --text:#171717; --text-muted:#737373;
+  --accent:#2563eb; --accent-hover:#1d4ed8;
+  --success:#15803d; --danger:#b91c1c; --warning:#a16207;
+  --code-bg:#f4f4f5;
+  --radius:6px; --radius-lg:8px;
+  --font:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+}
+*{box-sizing:border-box}
+html{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
+body{margin:0;font-family:var(--font);font-size:14px;line-height:1.5;color:var(--text);background:var(--bg)}
+code,pre,.mono{font-family:var(--mono)}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+h1,h2,h3,h4{margin:0;font-weight:600;letter-spacing:-.015em}
+h1{font-size:20px}h2{font-size:16px}h3{font-size:14px}
+hr{border:none;border-top:1px solid var(--border);margin:12px 0}
+
+.app-header{background:var(--panel);border-bottom:1px solid var(--border);padding:0 24px;position:sticky;top:0;z-index:10}
+.app-header__inner{max-width:1120px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;height:56px;gap:16px;flex-wrap:wrap}
+.app-header__brand{display:flex;align-items:center;gap:10px}
+.app-header__logo{width:26px;height:26px;border-radius:6px;background:var(--text);color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:11px;letter-spacing:-.02em}
+.app-header__title{font-weight:600;font-size:14px;letter-spacing:-.01em}
+.app-header__meta{font-size:12px;color:var(--text-muted);font-family:var(--mono);text-align:right;line-height:1.6}
+.app-header__meta code{background:var(--code-bg);padding:1px 5px;border-radius:3px;font-size:11px}
+.app-header__meta strong{color:var(--text);font-weight:600}
+
+.meta-strip{display:flex;flex-wrap:wrap;gap:16px;padding:12px 0;font-size:12px;color:var(--text-muted);border-bottom:1px solid var(--border);margin-bottom:20px}
+.meta-strip__item{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.meta-strip__item strong{color:var(--text);font-weight:600}
+
+.container{max-width:1120px;margin:0 auto;padding:16px 24px 32px}
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media(max-width:860px){.grid-2{grid-template-columns:1fr}}
+.stack{display:flex;flex-direction:column;gap:12px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+
+.card{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius-lg);margin-bottom:16px;overflow:hidden}
+.card--accent{border-left:3px solid var(--warning)}
+.card__header{padding:12px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.card__title{font-weight:600;font-size:13px;letter-spacing:-.01em;margin:0}
+.card__subtitle{font-size:12px;color:var(--text-muted);margin-top:2px}
+.card__body{padding:16px}
+.card__body form{margin-bottom:12px}
+.card__body form:last-child{margin-bottom:0}
+
+.field{margin-bottom:12px}
+label,.label{display:block;font-size:12px;font-weight:500;color:var(--text);margin-bottom:4px}
+input[type=text],input[type=password],input[type=number],select,textarea{
+  width:100%;padding:6px 10px;font:inherit;font-size:13px;
+  background:var(--panel);color:var(--text);
+  border:1px solid var(--border-strong);border-radius:var(--radius);
+  transition:border-color .15s,box-shadow .15s;outline:none;margin-bottom:10px;
+}
+input:focus,select:focus,textarea:focus{
+  border-color:var(--accent);box-shadow:0 0 0 3px rgba(37,99,235,.12);
+}
+.input--readonly,input[readonly]{background:var(--code-bg);color:var(--text-muted);font-family:var(--mono);font-size:11px}
+
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  padding:6px 12px;font:inherit;font-size:13px;font-weight:500;line-height:1.4;
+  border-radius:var(--radius);border:1px solid transparent;cursor:pointer;
+  background:var(--text);color:#fff;transition:background .15s,border-color .15s}
+.btn:hover{background:#0a0a0a;text-decoration:none}
+.btn--primary{background:var(--accent)}.btn--primary:hover{background:var(--accent-hover)}
+.btn--success{background:var(--success)}.btn--success:hover{background:#166534}
+.btn--danger{background:var(--danger)}.btn--danger:hover{background:#991b1b}
+.btn--warning{background:var(--warning)}.btn--warning:hover{background:#854d0e}
+.btn--secondary{background:var(--panel);color:var(--text);border-color:var(--border-strong)}
+.btn--secondary:hover{background:var(--bg)}
+.btn--sm{padding:4px 10px;font-size:12px}
+.btn--block{width:100%;margin-bottom:8px}
+.btn--block:last-child{margin-bottom:0}
+
+.badge{display:inline-flex;align-items:center;padding:1px 8px;font-size:11px;font-weight:500;
+  border-radius:10px;letter-spacing:.01em;line-height:1.6;white-space:nowrap}
+.badge--neutral{background:var(--code-bg);color:var(--text-muted)}
+.badge--accent{background:#dbeafe;color:#1e40af}
+.badge--success{background:#dcfce7;color:#166534}
+.badge--danger{background:#fee2e2;color:#991b1b}
+.badge--warning{background:#fef3c7;color:#92400e}
+.badge--mono{font-family:var(--mono);font-size:10px;letter-spacing:0}
+
+.table{width:100%;border-collapse:collapse;font-size:13px}
+.table th{text-align:left;padding:8px 12px;font-weight:500;font-size:11px;color:var(--text-muted);
+  background:var(--bg);border-bottom:1px solid var(--border);text-transform:uppercase;letter-spacing:.04em}
+.table td{padding:10px 12px;border-bottom:1px solid var(--border);vertical-align:top}
+.table tr:last-child td{border-bottom:none}
+.table tr:hover td{background:#fafafa}
+.table code{font-size:11px}
+
+.alert{padding:10px 14px;border-radius:var(--radius);font-size:13px;margin-bottom:16px;
+  border:1px solid;display:flex;align-items:flex-start;justify-content:space-between;
+  gap:12px;flex-wrap:wrap;font-weight:500}
+.alert--success{background:#f0fdf4;color:#166534;border-color:#bbf7d0}
+.alert--error{background:#fef2f2;color:#991b1b;border-color:#fecaca}
+.alert--warning{background:#fffbeb;color:#92400e;border-color:#fde68a}
+.alert--info{background:#eff6ff;color:#1e40af;border-color:#bfdbfe}
+
+.auth-bar{background:var(--panel);border:1px solid var(--border);border-radius:var(--radius-lg);
+  padding:10px 14px;margin-bottom:16px;display:flex;justify-content:space-between;
+  align-items:center;font-size:13px;gap:12px;flex-wrap:wrap}
+.auth-bar__info{display:flex;align-items:center;gap:8px;color:var(--text-muted);flex-wrap:wrap}
+.auth-bar__user{color:var(--text);font-weight:600}
+.auth-bar__login{display:flex;gap:8px;align-items:center;margin:0}
+.auth-bar__login input{margin-bottom:0;width:130px}
+
+.scanner{border:1px solid var(--border);background:var(--bg);border-radius:var(--radius);
+  padding:12px;margin-bottom:12px}
+.scanner__head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px}
+.scanner__label{font-size:12px;font-weight:600;color:var(--text)}
+.scanner__badge{font-size:11px;font-weight:500;padding:1px 8px;border-radius:10px;
+  background:#fef3c7;color:#92400e;white-space:nowrap}
+.scanner__hint{font-size:11px;color:var(--text-muted);margin-bottom:10px;line-height:1.5}
+.scanner__video-wrap{position:relative;width:100%;max-width:320px;margin:0 auto 10px;
+  background:#0f172a;border-radius:6px;overflow:hidden;aspect-ratio:4/3}
+.scanner__video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1);display:block}
+.scanner__overlay{position:absolute;inset:0;width:100%;height:100%;
+  transform:scaleX(-1);pointer-events:none}
+.scanner__actions{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.scanner__actions .btn{margin-bottom:0;flex:1}
+
+.block{padding:14px;border:1px solid var(--border);border-radius:var(--radius);
+  margin-bottom:10px;background:var(--panel)}
+.block:last-child{margin-bottom:0}
+.block__head{display:flex;justify-content:space-between;align-items:flex-start;
+  gap:12px;margin-bottom:8px;flex-wrap:wrap}
+.block__meta{font-size:11px;color:var(--text-muted);line-height:1.7;
+  font-family:var(--mono);margin-bottom:8px}
+.block__meta code{background:var(--code-bg);padding:1px 5px;border-radius:3px}
+.block__tx{background:var(--bg);border-left:2px solid var(--accent);padding:6px 10px;
+  margin-top:6px;border-radius:4px;font-size:12px;display:flex;gap:8px;
+  align-items:flex-start;flex-wrap:wrap}
+.block details{margin-top:8px}
+.block summary{cursor:pointer;font-size:12px;color:var(--text-muted);font-weight:500}
+.block pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:6px;
+  font-size:11px;overflow-x:auto;margin-top:8px;line-height:1.5}
+
+.muted{color:var(--text-muted)}
+.small{font-size:12px}
+.mono{font-family:var(--mono)}
+.inline{display:inline}
+"""
+
+
+# ========================= JS =========================
+_UI_JS = r"""
+const SECP_P  = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2Fn;
+const SECP_N  = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141n;
+const SECP_GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798n;
+const SECP_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8n;
+
+function mod(a, m) { const r = a % m; return r >= 0n ? r : r + m; }
+function modInv(a, m) {
+    let [t, newT] = [0n, 1n], [r, newR] = [m, mod(a, m)];
+    while (newR !== 0n) {
+        const q = r / newR;
+        [t, newT] = [newT, t - q * newT];
+        [r, newR] = [newR, r - q * newR];
+    }
+    return mod(t, m);
+}
+function ptAdd(P, Q) {
+    if (!P) return Q; if (!Q) return P;
+    if (P[0] === Q[0]) {
+        if (P[1] !== Q[1]) return null;
+        const lam = mod(3n * P[0] * P[0] * modInv(2n * P[1], SECP_P), SECP_P);
+        const rx = mod(lam * lam - 2n * P[0], SECP_P);
+        return [rx, mod(lam * (P[0] - rx) - P[1], SECP_P)];
+    }
+    const lam = mod((Q[1] - P[1]) * modInv(Q[0] - P[0], SECP_P), SECP_P);
+    const rx = mod(lam * lam - P[0] - Q[0], SECP_P);
+    return [rx, mod(lam * (P[0] - rx) - P[1], SECP_P)];
+}
+function ptMul(k, P = [SECP_GX, SECP_GY]) {
+    let R = null, A = P, d = k;
+    while (d > 0n) {
+        if (d & 1n) R = ptAdd(R, A);
+        A = ptAdd(A, A);
+        d >>= 1n;
+    }
+    return R;
+}
+async function sha256Hex(str) {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function deriveClientFarmerKeypair(nik, pin) {
+    const seedHex = await sha256Hex('ERDKK_FARMER_SEED:' + nik.trim() + ':' + pin.trim());
+    const privInt = (BigInt('0x' + seedHex) % (SECP_N - 1n)) + 1n;
+    const pubPt = ptMul(privInt);
+    const prefix = (pubPt[1] % 2n === 0n) ? '02' : '03';
+    const pubHex = prefix + pubPt[0].toString(16).padStart(64, '0');
+    return { privInt, pubHex };
+}
+function intToDerBytes(n) {
+    let hex = n.toString(16);
+    if (hex.length % 2) hex = '0' + hex;
+    const bytes = hex.match(/.{2}/g).map(h => parseInt(h, 16));
+    if (bytes[0] & 0x80) bytes.unshift(0x00);
+    return bytes;
+}
+async function signEcdsaDerHex(privInt, message) {
+    const zHex = await sha256Hex(message);
+    const z = BigInt('0x' + zHex);
+    const kHex = await sha256Hex(privInt.toString(16).padStart(64, '0') + ':' + zHex);
+    const k = (BigInt('0x' + kHex) % (SECP_N - 1n)) + 1n;
+    const R = ptMul(k);
+    const r = mod(R[0], SECP_N);
+    let s = mod(modInv(k, SECP_N) * (z + r * privInt), SECP_N);
+    if (s > SECP_N / 2n) s = SECP_N - s;
+    const rDer = intToDerBytes(r);
+    const sDer = intToDerBytes(s);
+    const seqLen = 2 + rDer.length + 2 + sDer.length;
+    const der = [0x30, seqLen, 0x02, rDer.length, ...rDer, 0x02, sDer.length, ...sDer];
+    return der.map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function signRegFarmer(ev) {
+    ev.preventDefault();
+    const nik = document.getElementById('reg_nik').value.trim();
+    const pin = document.getElementById('reg_pin').value.trim();
+    const idLahan = document.getElementById('reg_lahan').value.trim().toUpperCase();
+    const wilayah = document.getElementById('reg_wilayah').value.trim().toUpperCase();
+    const kuota = parseInt(document.getElementById('reg_kuota').value || '100', 10);
+    if (pin.length < 4) { alert('PIN minimal 4 karakter.'); return false; }
+
+    const kp = await deriveClientFarmerKeypair(nik, pin);
+    const ts = (Date.now() / 1000).toFixed(3);
+    const regMsg = 'REG_PETANI:' + kp.pubHex + ':' + idLahan + ':' + wilayah + ':' + kuota + ':' + ts;
+    const sigHex = await signEcdsaDerHex(kp.privInt, regMsg);
+
+    document.getElementById('reg_pub_key').value = kp.pubHex;
+    document.getElementById('reg_tx_timestamp').value = ts;
+    document.getElementById('reg_signature').value = sigHex;
+    document.getElementById('reg_pin').value = '';
+    ev.target.submit();
+    return true;
+}
+
+async function signKiosRedemption(ev) {
+    ev.preventDefault();
+    const nik = document.getElementById('kios_nik').value.trim();
+    const pin = document.getElementById('kios_pin').value.trim();
+    const kiosId = document.getElementById('kios_id').value.trim();
+    const karungRaw = document.getElementById('kios_karung').value;
+    const karungList = karungRaw.split(',').map(s => s.trim()).filter(Boolean);
+    if (!karungList.length || pin.length < 4) {
+        alert('Lengkapi PIN dan kode karung terlebih dahulu.');
+        return false;
+    }
+
+    const kp = await deriveClientFarmerKeypair(nik, pin);
+    const infoResp = await fetch('/api/farmer-nonce?pub_key=' + encodeURIComponent(kp.pubHex) + '&karung=' + encodeURIComponent(karungList.join(',')));
+    const info = await infoResp.json();
+    if (info.status !== 'OK') {
+        alert(info.error || 'Gagal memeriksa nonce/karung.');
+        return false;
+    }
+
+    const ts = (Date.now() / 1000).toFixed(3);
+    const signStr = kp.pubHex + ':' + info.total_kg + ':' + kiosId + ':' + karungList.join(',') + ':' + info.nonce + ':' + ts;
+    const sigHex = await signEcdsaDerHex(kp.privInt, signStr);
+
+    document.getElementById('kios_pub_key').value = kp.pubHex;
+    document.getElementById('kios_tx_timestamp').value = ts;
+    document.getElementById('kios_farmer_signature').value = sigHex;
+    document.getElementById('kios_pin').value = '';
+    ev.target.submit();
+    return true;
+}
+
+const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model/';
+const activeStreams = {};
+const detectTimers = {};
+let faceModelsLoaded = false;
+
+async function ensureFaceModels(badge) {
+    if (faceModelsLoaded) return true;
+    if (typeof faceapi === 'undefined') {
+        alert('Library face-api.js belum siap. Periksa koneksi internet.');
+        return false;
+    }
+    try {
+        if (badge) { badge.textContent = 'Memuat Model AI...'; }
+        await Promise.all([
+            faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+            faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
+            faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+            faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+        ]);
+        faceModelsLoaded = true;
+        return true;
+    } catch (err) {
+        alert('Gagal memuat model AI wajah: ' + err.message);
+        return false;
+    }
+}
+
+async function startFaceCam(prefix) {
+    const video = document.getElementById(prefix + '_video');
+    const overlay = document.getElementById(prefix + '_overlay');
+    const badge = document.getElementById(prefix + '_status');
+    if (!(await ensureFaceModels(badge))) return;
+
+    try {
+        if (detectTimers[prefix]) clearInterval(detectTimers[prefix]);
+        if (activeStreams[prefix]) activeStreams[prefix].getTracks().forEach(t => t.stop());
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 640, height: 480 }, audio: false });
+        activeStreams[prefix] = stream;
+        video.srcObject = stream;
+        badge.textContent = 'Kamera Aktif — Pastikan Hanya 1 Wajah di Layar';
+        badge.style.background = '#dbeafe';
+        badge.style.color = '#1e40af';
+
+        detectTimers[prefix] = setInterval(async () => {
+            if (!video.videoWidth || video.paused) return;
+            overlay.width = video.videoWidth;
+            overlay.height = video.videoHeight;
+            const ctx = overlay.getContext('2d');
+            ctx.clearRect(0, 0, overlay.width, overlay.height);
+            const dets = await faceapi.detectAllFaces(video, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.5 })).withFaceLandmarks();
+            dets.forEach((det, idx) => {
+                const box = det.detection.box;
+                ctx.strokeStyle = dets.length === 1 ? '#22c55e' : '#ef4444';
+                ctx.lineWidth = 3;
+                ctx.strokeRect(box.x, box.y, box.width, box.height);
+                if (idx === 0) faceapi.draw.drawFaceLandmarks(overlay, det);
+            });
+        }, 250);
+    } catch (err) {
+        alert('Gagal membuka webcam: ' + err.message);
+    }
+}
+
+function calcNoseYawRatio(landmarks) {
+    const pts = landmarks.positions;
+    const leftCheek = pts[1].x;
+    const rightCheek = pts[15].x;
+    const noseTip = pts[30].x;
+    const span = Math.max(1, rightCheek - leftCheek);
+    return (noseTip - leftCheek) / span;
+}
+
+async function captureFaceWithLiveness(prefix, multiSample) {
+    const video = document.getElementById(prefix + '_video');
+    const badge = document.getElementById(prefix + '_status');
+    if (!video.videoWidth) { alert('Klik "1. Buka Kamera" terlebih dahulu.'); return; }
+    if (!(await ensureFaceModels(badge))) return;
+
+    badge.textContent = 'Uji Liveness: Gerakkan Kepala...';
+    const captured = [];
+    const framesToCapture = multiSample ? 6 : 5;
+
+    for (let i = 0; i < framesToCapture; i++) {
+        const dets = await faceapi
+            .detectAllFaces(video, new faceapi.SsdMobilenetv1Options({ minConfidence: 0.6 }))
+            .withFaceLandmarks()
+            .withFaceDescriptors();
+
+        if (dets.length > 1) {
+            document.getElementById(prefix + '_liveness_ok').value = '0';
+            badge.textContent = 'Gagal: Terdeteksi Lebih dari 1 Wajah';
+            badge.style.background = '#fee2e2';
+            badge.style.color = '#991b1b';
+            alert('Terdeteksi ' + dets.length + ' wajah di kamera. Pastikan hanya 1 orang berada di depan kamera saat memindai.');
+            return;
+        }
+        if (dets.length === 1 && dets[0].descriptor) {
+            const yaw = calcNoseYawRatio(dets[0].landmarks);
+            captured.push({
+                descriptor: dets[0].descriptor,
+                yaw: yaw,
+                frontalError: Math.abs(yaw - 0.5)
+            });
+        }
+        await new Promise(r => setTimeout(r, 220));
+    }
+
+    if (captured.length < 2) {
+        alert('Wajah tidak terdeteksi konsisten. Pastikan pencahayaan cukup.');
+        return;
+    }
+
+    const yawRatios = captured.map(c => c.yaw);
+    const yawDelta = Math.max(...yawRatios) - Math.min(...yawRatios);
+    if (yawDelta < 0.035) {
+        document.getElementById(prefix + '_liveness_ok').value = '0';
+        badge.textContent = 'Liveness Gagal (Foto Statis Terdeteksi)';
+        badge.style.background = '#fee2e2';
+        badge.style.color = '#991b1b';
+        alert('Uji Liveness gagal: Tidak terdeteksi gerakan kepala (delta: ' + yawDelta.toFixed(3) + '). Gerakkan wajah sedikit ke kiri/kanan saat memindai.');
+        return;
+    }
+
+    captured.sort((a, b) => a.frontalError - b.frontalError);
+    const bestFrames = captured.slice(0, Math.min(2, captured.length));
+
+    const avg = new Float32Array(128);
+    for (const item of bestFrames) {
+        for (let j = 0; j < 128; j++) avg[j] += item.descriptor[j] / bestFrames.length;
+    }
+
+    const code = 'FACEEMB1:' + Array.from(avg).map(v => Number(v).toFixed(5)).join(',');
+    document.getElementById(prefix + '_face_code').value = code;
+    document.getElementById(prefix + '_liveness_ok').value = '1';
+    badge.textContent = 'Liveness (Δ' + yawDelta.toFixed(3) + ') & Biometrik 128-D Terkunci';
+    badge.style.background = '#dcfce7';
+    badge.style.color = '#166534';
+}
+"""
+
+
+# ========================= PAGE RENDER =========================
 def render_page(session: dict | None, msg: str = "", msg_type: str = "success") -> str:
     chain_resp = send_tcp_request(NODE_ADDR, {"action": "GET_CHAIN"})
     chain = chain_resp.get("chain", [])
@@ -215,11 +686,16 @@ def render_page(session: dict | None, msg: str = "", msg_type: str = "success") 
     is_node_validator = chain_resp.get("is_validator", False)
     active_val_id = chain_resp.get("active_validator_id")
     peers_count = chain_resp.get("peers_count", 0)
+    slot_duration = chain_resp.get("slot_duration_sec", 12)
     onchain_state = chain_resp.get("current_state", {})
+    contract_info = chain_resp.get("contract_info") or onchain_state.get("contract_info", {})
+    contract_addr = contract_info.get("address", "-")
 
     current_period = onchain_state.get("current_period", 1)
     periode_label = onchain_state.get("periode_label", "2026-MT1")
+    petani_registry = onchain_state.get("petani_registry", {})
     petani_onchain = onchain_state.get("petani", {})
+    riwayat_kuota = onchain_state.get("riwayat_kuota", [])
     karung_onchain = onchain_state.get("karung_pupuk", {})
     validators_onchain = onchain_state.get("validators", {})
     kios_onchain = onchain_state.get("kios_terdaftar", {})
@@ -231,10 +707,10 @@ def render_page(session: dict | None, msg: str = "", msg_type: str = "success") 
     can_pupuk = has_permission(session, ("PT_PUPUK",))
     can_vote = has_permission(session, ("KEMENTAN", "PT_PUPUK", "DINAS"))
 
-    db_mode_label = "Supabase Cloud (public.farmers)" if DB.use_supabase else "SQLite Lokal Fallback"
+    db_mode_label = "Supabase Cloud" if DB.use_supabase else "SQLite Lokal"
     all_farmers = DB.list_semua_petani()
     pending_farmers = [f for f in all_farmers if f.get("status") == "PENDING"]
-    active_or_revoked_farmers = [f for f in all_farmers if f.get("status") != "PENDING"]
+    active_or_revoked_farmers = [f for f in all_farmers if f.get("status") == "APPROVED"]
 
     offchain_root, _ = DB.bangun_merkle_tree(simpan_proof_ke_db=False)
     merkle_out_of_sync = (offchain_root != "0" * 64) and (offchain_root != erdkk_root) and (erdkk_root != "-")
@@ -243,310 +719,341 @@ def render_page(session: dict | None, msg: str = "", msg_type: str = "success") 
     quorum_needed = (active_vals_count // 2) + 1 if active_vals_count > 0 else 1
     pubkey_to_nama = {p["pub_key"]: p["nama"] for p in all_farmers}
 
+    # ===== Auth bar =====
     if session:
         auth_bar_html = f"""
-        <div style="background:#1e293b; color:#e2e8f0; padding:10px 16px; border-radius:8px; margin-bottom:16px; display:flex; justify-content:space-between; align-items:center; font-size:13px">
-            <div>Login Aktif: <strong>{esc(session['label'])}</strong> (<code>{esc(session['username'])}</code> | Role: <span style="color:#38bdf8">{esc(session['role'])}</span>)</div>
-            <form method="POST" action="/logout" style="margin:0">
-                <button type="submit" style="background:#ef4444; color:white; border:none; padding:5px 12px; border-radius:6px; font-size:12px; font-weight:600; cursor:pointer">Logout</button>
-            </form>
-        </div>
-        """
+        <div class="auth-bar">
+          <div class="auth-bar__info">
+            <span>Masuk sebagai <span class="auth-bar__user">{esc(session['label'])}</span></span>
+            <span class="badge badge--accent">{esc(session['role'])}</span>
+            <span class="mono small muted">@{esc(session['username'])}</span>
+          </div>
+          <form method="POST" action="/logout" style="margin:0">
+            <button type="submit" class="btn btn--secondary btn--sm">Logout</button>
+          </form>
+        </div>"""
     else:
         auth_bar_html = """
-        <div class="card" style="background:#fffbeb; border:1px solid #f59e0b; padding:14px 18px">
-            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px">
-                <div style="font-size:13px; color:#92400e">
-                    <strong>Mode Publik (Belum Login Instansi):</strong> Pendaftaran petani mandiri terbuka, namun operasi Kios, Dinas, PT Pupuk, dan Konsorsium memerlukan autentikasi sesi RBAC.
-                    <div style="font-size:11px; margin-top:3px">Akun uji: <code>admin/admin123</code> | <code>dinas/dinas123</code> | <code>kios01/kios123</code> | <code>pupuk/pupuk123</code> | <code>kementan/kementan123</code></div>
-                </div>
-                <form method="POST" action="/login" style="display:flex; gap:8px; align-items:center; margin:0">
-                    <input name="username" placeholder="Username" required style="width:120px; margin:0; padding:6px 8px">
-                    <input type="password" name="password" placeholder="Password" required style="width:120px; margin:0; padding:6px 8px">
-                    <button type="submit" style="background:#0f172a; color:white; border:none; padding:7px 14px; border-radius:6px; font-weight:600; cursor:pointer">Login Instansi</button>
-                </form>
-            </div>
-        </div>
-        """
+        <div class="auth-bar">
+          <div class="auth-bar__info">
+            <strong>Mode Publik</strong>
+            <span>Pendaftaran mandiri terbuka; operasi Kios/Dinas/Pupuk memerlukan login.</span>
+          </div>
+          <form method="POST" action="/login" class="auth-bar__login">
+            <input name="username" placeholder="username" required>
+            <input type="password" name="password" placeholder="password" required>
+            <button type="submit" class="btn btn--primary btn--sm">Masuk</button>
+          </form>
+        </div>"""
 
+    # ===== Alert =====
     alert_html = ""
     if msg:
-        bg = "#dcfce7; color:#166534; border:1px solid #86efac" if msg_type == "success" else "#fee2e2; color:#991b1b; border:1px solid #fca5a5"
-        alert_html = f'<div style="padding:14px 18px; border-radius:8px; margin-bottom:20px; font-weight:600; background:{bg};">{esc(msg)}</div>'
+        variant = "success" if msg_type == "success" else "error"
+        alert_html = f'<div class="alert alert--{variant}">{esc(msg)}</div>'
 
+    # ===== Sync banner =====
     sync_banner_html = ""
     if merkle_out_of_sync:
         sync_btn = ""
         if can_dinas:
-            sync_btn = """
-            <form method="POST" action="/merkle/sync" style="margin:0">
-                <button type="submit" style="background:#b45309; color:white; border:none; padding:8px 14px; border-radius:6px; font-weight:600; cursor:pointer">
-                    Sinkronkan Merkle Root ke Blockchain (Batch)
-                </button>
-            </form>
-            """
+            sync_btn = '<form method="POST" action="/merkle/sync" style="margin:0"><button type="submit" class="btn btn--warning btn--sm">Sinkronkan Root</button></form>'
         sync_banner_html = f"""
-        <div style="background:#fef3c7; color:#92400e; border:1px solid #f59e0b; padding:12px 16px; border-radius:8px; margin-bottom:20px; display:flex; justify-content:space-between; align-items:center; gap:12px">
-            <div><strong>Batch Anchoring Siap:</strong> Terdapat perubahan petani <code>APPROVED</code> di Supabase yang belum disinkronkan ke root on-chain.</div>
-            {sync_btn}
-        </div>
-        """
+        <div class="alert alert--warning">
+          <span><strong>Batch Anchoring Siap.</strong> Ada perubahan APPROVED yang belum disinkronkan ke on-chain.</span>
+          {sync_btn}
+        </div>"""
 
+    # ===== Pending panel =====
     pending_panel_html = ""
     if pending_farmers:
         bulk_batch_btn = ""
         if can_dinas and len(pending_farmers) > 1:
             bulk_batch_btn = f"""
             <form method="POST" action="/petani/approve_batch_all" style="margin:0">
-                <button type="submit" style="background:#0284c7; color:white; border:none; padding:6px 12px; border-radius:6px; cursor:pointer; font-size:12px; font-weight:600">
-                    Setujui Semua ({len(pending_farmers)}) ke Batch
-                </button>
-            </form>
-            """
+              <button type="submit" class="btn btn--primary btn--sm">Setujui Semua ({len(pending_farmers)})</button>
+            </form>"""
 
         rows_pending = ""
         for pf in pending_farmers:
-            aksi_pending = "<span style='color:#64748b; font-size:12px'>Login sebagai Dinas untuk menyetujui</span>"
+            reg_oc = petani_registry.get(pf["pub_key"], {})
+            blk_idx = reg_oc.get("block_index")
+            blk_badge = f'<span class="badge badge--accent badge--mono">Blok #{blk_idx}</span>' if blk_idx is not None else '<span class="badge badge--warning">Mempool</span>'
+            aksi_pending = '<span class="muted small">Login Dinas untuk menyetujui</span>'
             if can_dinas:
                 aksi_pending = f"""
-                <div style="display:flex; gap:6px; flex-wrap:wrap">
-                    <form method="POST" action="/petani/approve" style="margin:0">
-                        <input type="hidden" name="farmer_id" value="{esc(pf['id'])}">
-                        <input type="hidden" name="sync_now" value="0">
-                        <button type="submit" style="background:#0284c7; color:white; border:none; padding:5px 10px; border-radius:5px; cursor:pointer; font-size:12px; font-weight:600" title="Setujui di Supabase tanpa transaksi blok langsung (hemat storage)">Setujui (Batch)</button>
-                    </form>
-                    <form method="POST" action="/petani/approve" style="margin:0">
-                        <input type="hidden" name="farmer_id" value="{esc(pf['id'])}">
-                        <input type="hidden" name="sync_now" value="1">
-                        <button type="submit" style="background:#16a34a; color:white; border:none; padding:5px 10px; border-radius:5px; cursor:pointer; font-size:12px; font-weight:600" title="Setujui &amp; langsung kirim UPDATE_MERKLE_ROOT ke blockchain">Setujui &amp; Sync</button>
-                    </form>
-                    <form method="POST" action="/petani/revoke" style="margin:0">
-                        <input type="hidden" name="farmer_id" value="{esc(pf['id'])}">
-                        <button type="submit" style="background:#ef4444; color:white; border:none; padding:5px 10px; border-radius:5px; cursor:pointer; font-size:12px">Tolak</button>
-                    </form>
-                </div>
-                """
+                <form method="POST" action="/petani/approve" class="inline" style="margin:0">
+                  <input type="hidden" name="farmer_id" value="{esc(pf['id'])}">
+                  <button type="submit" class="btn btn--success btn--sm">Setujui</button>
+                </form>
+                <form method="POST" action="/petani/revoke" class="inline" style="margin:0 0 0 6px">
+                  <input type="hidden" name="farmer_id" value="{esc(pf['id'])}">
+                  <button type="submit" class="btn btn--danger btn--sm">Tolak</button>
+                </form>"""
             rows_pending += f"""
             <tr>
-                <td><strong>{esc(pf['nama'])}</strong><br><small style="color:#64748b">NIK-HMAC: <code>{esc(pf['nik_hash'][:14])}...</code></small></td>
-                <td>{esc(pf['id_lahan'])} ({esc(pf['wilayah_kode'])})</td>
-                <td><code style="font-size:11px">{esc(pf['pub_key'][:22])}...</code></td>
-                <td>{pf['kuota_awal_kg']} kg</td>
-                <td><span style="background:#f59e0b; color:white; padding:3px 8px; border-radius:12px; font-size:11px">PENDING</span></td>
-                <td>{aksi_pending}</td>
-            </tr>
-            """
-        pending_panel_html = f"""
-        <div class="card" style="border-left:4px solid #f59e0b">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px">
-                <h3 style="margin:0">Antrean Verifikasi Pendaftaran Baru ({len(pending_farmers)} Menunggu Persetujuan Dinas)</h3>
-                {bulk_batch_btn}
-            </div>
-            <table>
-                <thead>
-                    <tr><th>Nama &amp; NIK-HMAC</th><th>Lahan &amp; Wilayah</th><th>Public Key</th><th>Kuota</th><th>Status</th><th>Tindakan (Hybrid Batch / Real-Time)</th></tr>
-                </thead>
-                <tbody>{rows_pending}</tbody>
-            </table>
-        </div>
-        """
+              <td><strong>{esc(pf['nama'])}</strong><br><span class="mono small muted">NIK: {esc(pf['nik_hash'][:14])}...</span></td>
+              <td>{esc(pf['id_lahan'])} · {esc(pf['wilayah_kode'])}</td>
+              <td class="mono small">{esc(pf['pub_key'][:22])}...</td>
+              <td>{pf['kuota_awal_kg']} kg</td>
+              <td>{blk_badge}</td>
+              <td><span class="badge badge--warning">PENDING</span></td>
+              <td>{aksi_pending}</td>
+            </tr>"""
 
+        pending_panel_html = f"""
+        <div class="card card--accent">
+          <div class="card__header">
+            <div>
+              <h3 class="card__title">Antrean Pendaftaran ({len(pending_farmers)})</h3>
+              <div class="card__subtitle">Menunggu persetujuan Dinas Pertanian</div>
+            </div>
+            {bulk_batch_btn}
+          </div>
+          <div class="card__body" style="padding:0">
+            <table class="table">
+              <thead><tr><th>Nama</th><th>Lahan</th><th>Public Key</th><th>Kuota</th><th>Blok</th><th>Status</th><th>Tindakan</th></tr></thead>
+              <tbody>{rows_pending}</tbody>
+            </table>
+          </div>
+        </div>"""
+
+    # ===== Farmers table =====
     rows_petani = ""
     for p in active_or_revoked_farmers:
         pub = p["pub_key"]
         oc = petani_onchain.get(f"{current_period}:{pub}", {})
+        reg_oc = petani_registry.get(pub, {})
         sisa_kuota = oc.get("sisa_kuota_kg", p["kuota_awal_kg"])
         nonce = oc.get("nonce", 0)
         status_chain = oc.get("status", p["status"])
-        badge_color = "#16a34a" if status_chain in ("ACTIVE", "APPROVED") else "#dc2626"
+        blk_idx = oc.get("block_index") if oc.get("block_index") is not None else reg_oc.get("block_index")
+        blk_badge = f'<span class="badge badge--accent badge--mono">Blok #{blk_idx}</span>' if blk_idx is not None else '<span class="badge badge--warning">Mempool</span>'
+        status_variant = "success" if status_chain in ("ACTIVE", "APPROVED") else "danger"
         proof_len = len(p.get("merkle_proof") or [])
 
-        aksi_td = "-"
+        aksi_td = "—"
         if can_dinas and p["status"] == "APPROVED":
             aksi_td = f"""
-                <form method="POST" action="/petani/revoke" style="display:inline">
-                    <input type="hidden" name="farmer_id" value="{esc(p['id'])}">
-                    <button type="submit" style="background:#ef4444; color:white; border:none; padding:5px 10px; border-radius:5px; cursor:pointer; font-size:12px">Nonaktifkan</button>
-                </form>
-            """
+            <form method="POST" action="/petani/revoke" style="margin:0">
+              <input type="hidden" name="farmer_id" value="{esc(p['id'])}">
+              <button type="submit" class="btn btn--danger btn--sm">Nonaktifkan</button>
+            </form>"""
 
         rows_petani += f"""
         <tr>
-            <td><small style="color:#475569">NIK-HMAC: <code>{esc(p['nik_hash'][:14])}...</code></small><br><small style="color:#64748b">KK-HMAC: <code>{esc(p['kk_hash'][:14])}...</code></small></td>
-            <td><strong>{esc(p['nama'])}</strong><br><small style="color:#0284c7">{esc(p['id_lahan'])} ({esc(p['wilayah_kode'])})</small></td>
-            <td><code style="font-size:11px">{esc(pub[:22])}...</code><br><small style="color:#64748b">Nonce: {nonce} | Proof: {proof_len} node</small></td>
-            <td><strong>{sisa_kuota} kg</strong> / {p['kuota_awal_kg']} kg</td>
-            <td><span style="background:{badge_color}; color:white; padding:3px 8px; border-radius:12px; font-size:12px">{esc(status_chain)}</span></td>
-            <td>{aksi_td}</td>
-        </tr>
-        """
+          <td class="mono small">
+            NIK: {esc(p['nik_hash'][:14])}...<br>
+            <span class="muted">KK: {esc(p['kk_hash'][:14])}...</span>
+          </td>
+          <td><strong>{esc(p['nama'])}</strong><br><span class="small muted">{esc(p['id_lahan'])} · {esc(p['wilayah_kode'])}</span></td>
+          <td class="mono small">{esc(pub[:22])}...<br><span class="muted small">Nonce {nonce} · Proof {proof_len}</span></td>
+          <td><strong>{sisa_kuota}</strong> / {p['kuota_awal_kg']} kg</td>
+          <td>{blk_badge}</td>
+          <td><span class="badge badge--{status_variant}">{esc(status_chain)}</span></td>
+          <td>{aksi_td}</td>
+        </tr>"""
 
+    if not rows_petani:
+        rows_petani = '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px">Belum ada data petani terverifikasi.</td></tr>'
+
+    farmers_card = f"""
+    <div class="card">
+      <div class="card__header">
+        <div>
+          <h3 class="card__title">Penerima Subsidi Terverifikasi</h3>
+          <div class="card__subtitle">Periode {esc(periode_label)} · HMAC-SHA256 + Pepper</div>
+        </div>
+      </div>
+      <div class="card__body" style="padding:0">
+        <table class="table">
+          <thead><tr><th>HMAC Identitas</th><th>Nama &amp; Lahan</th><th>Public Key</th><th>Kuota</th><th>Blok</th><th>Status</th><th>Aksi</th></tr></thead>
+          <tbody>{rows_petani}</tbody>
+        </table>
+      </div>
+    </div>"""
+
+    # ===== Riwayat kuota =====
+    rows_riwayat_kuota = ""
+    for rq in reversed(riwayat_kuota):
+        blk_r = f'<span class="badge badge--accent badge--mono">Blok #{rq["block_index"]}</span>' if rq.get("block_index") is not None else '<span class="badge badge--warning">Mempool</span>'
+        wkt_r = datetime.fromtimestamp(rq["timestamp"]).strftime("%Y-%m-%d %H:%M:%S") if rq.get("timestamp") else "-"
+        rows_riwayat_kuota += f"""
+        <tr>
+          <td>{blk_r}</td>
+          <td><strong>{esc(rq.get('nama_petani', '-'))}</strong><br><span class="mono small muted">{esc(rq.get('pub_key', '')[:18])}...</span></td>
+          <td><span style="color:var(--danger);font-weight:600">{rq.get('kuota_lama_kg', 0)} kg</span> → <span style="color:var(--success);font-weight:700">{rq.get('kuota_baru_kg', 0)} kg</span></td>
+          <td class="small muted">{esc(wkt_r)}</td>
+        </tr>"""
+
+    riwayat_kuota_html = ""
+    if rows_riwayat_kuota:
+        riwayat_kuota_html = f"""
+        <div class="card">
+          <div class="card__header">
+            <h3 class="card__title">Riwayat Perubahan Kuota</h3>
+          </div>
+          <div class="card__body" style="padding:0">
+            <table class="table">
+              <thead><tr><th>Blok</th><th>Petani</th><th>Perubahan</th><th>Waktu</th></tr></thead>
+              <tbody>{rows_riwayat_kuota}</tbody>
+            </table>
+          </div>
+        </div>"""
+
+    # ===== Karung =====
     rows_karung = ""
     for kode, k in karung_onchain.items():
-        st_color = "#16a34a" if k["status"] == "STOK_KIOS" else ("#dc2626" if k["status"] == "TERPAKAI" else "#d97706")
+        st = k["status"]
+        variant = "success" if st == "STOK_KIOS" else ("danger" if st == "TERPAKAI" else "warning")
+        blk_k = f'<span class="badge badge--accent badge--mono">Blok #{k["block_index"]}</span>' if k.get("block_index") is not None else '<span class="badge badge--neutral">Genesis</span>'
         pub_pemilik = k.get("pemilik_pub_key")
         if pub_pemilik:
             nama_pemilik = pubkey_to_nama.get(pub_pemilik, "Petani Terdaftar")
-            pemilik_html = f"<strong>{esc(nama_pemilik)}</strong><br><code style='font-size:11px'>{esc(pub_pemilik[:18])}...</code>"
+            pemilik_html = f"<strong>{esc(nama_pemilik)}</strong><br><span class='mono small muted'>{esc(pub_pemilik[:18])}...</span>"
         else:
-            pemilik_html = "-"
-
+            pemilik_html = '<span class="muted">—</span>'
         rows_karung += f"""
         <tr>
-            <td><strong>{esc(kode)}</strong></td>
-            <td>{esc(k['jenis'])} ({k['berat_kg']} kg)</td>
-            <td>{esc(k['kios_id'])}</td>
-            <td><span style="background:{st_color}; color:white; padding:3px 8px; border-radius:12px; font-size:12px">{esc(k['status'])}</span></td>
-            <td>{pemilik_html}</td>
-        </tr>
-        """
+          <td class="mono"><strong>{esc(kode)}</strong></td>
+          <td>{esc(k['jenis'])} · {k['berat_kg']} kg</td>
+          <td>{esc(k['kios_id'])}</td>
+          <td>{blk_k}</td>
+          <td><span class="badge badge--{variant}">{esc(st)}</span></td>
+          <td>{pemilik_html}</td>
+        </tr>"""
 
-    blocks_html = ""
-    for b in reversed(chain):
-        waktu = "Genesis Block" if b["timestamp"] == 0 else datetime.fromtimestamp(b["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
-        tx_summary = json.dumps(b["transactions_data"], indent=2)
+    if not rows_karung:
+        rows_karung = '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px">Belum ada karung tercatat.</td></tr>'
 
-        tx_badges_html = ""
-        if b["index"] == 0:
-            tx_badges_html = "<div style='font-size:12px; color:#475569; margin-top:6px'>• <strong>Inisialisasi Genesis:</strong> Periode 2026-MT1, Whitelist Merkle Root e-RDKK &amp; 3 Validator Konsorsium</div>"
-        else:
-            for tx in b["transactions_data"]:
-                pelaku, rincian = deskripsi_transaksi(tx)
-                tx_badges_html += f"""
-                <div style="background:white; border-left:3px solid #2563eb; padding:6px 10px; margin-top:6px; border-radius:4px; font-size:12px">
-                    <span style="background:#dbeafe; color:#1e40af; padding:2px 6px; border-radius:4px; font-weight:700">{esc(pelaku)}</span>
-                    <span style="margin-left:6px; color:#1e293b">{esc(rincian)}</span>
-                </div>
-                """
+    karung_card = f"""
+    <div class="card">
+      <div class="card__header">
+        <h3 class="card__title">Rantai Pasok Karung ({len(karung_onchain)})</h3>
+      </div>
+      <div class="card__body" style="padding:0">
+        <table class="table">
+          <thead><tr><th>Kode</th><th>Jenis</th><th>Kios</th><th>Blok</th><th>Status</th><th>Penerima</th></tr></thead>
+          <tbody>{rows_karung}</tbody>
+        </table>
+      </div>
+    </div>"""
 
-        blocks_html += f"""
-        <div style="border:1px solid #cbd5e1; border-radius:8px; padding:14px; margin-bottom:12px; background:#f8fafc">
-            <div style="display:flex; justify-content:space-between; margin-bottom:6px">
-                <strong>Blok #{b['index']} — Disegel Validator: <span style="color:#2563eb">{esc(b['validator_id'])}</span></strong>
-                <span style="color:#64748b; font-size:13px">{esc(waktu)}</span>
-            </div>
-            <div style="font-size:12px; color:#334155; line-height:1.6">
-                <div><strong>Prev Hash:</strong> <code>{esc(b['previous_hash'][:28])}...</code></div>
-                <div><strong>Merkle Root:</strong> <code>{esc(b['merkle_root'][:28])}...</code> | <strong>State Root:</strong> <code>{esc(b['state_root'][:28])}...</code></div>
-            </div>
-            {tx_badges_html}
-            <details style="margin-top:8px">
-                <summary style="cursor:pointer; color:#0f172a; font-size:12px; font-weight:600">Lihat Raw JSON Blok ({len(b['transactions_data'])} item)</summary>
-                <pre style="background:#0f172a; color:#e2e8f0; padding:10px; border-radius:6px; font-size:11px; overflow-x:auto; margin-top:6px">{esc(tx_summary)}</pre>
-            </details>
-        </div>
-        """
-
-    val_badges = " ".join([
-        f'<span style="background:{"#16a34a" if v["status"]=="ACTIVE" else "#64748b"}; color:white; padding:4px 10px; border-radius:14px; font-size:12px; margin-right:6px">{esc(k)} ({esc(v["status"])})</span>'
-        for k, v in validators_onchain.items()
-    ])
-
-    kios_badges = " ".join([
-        f'<span style="background:{"#0284c7" if v["status"]=="ACTIVE" else "#dc2626"}; color:white; padding:3px 9px; border-radius:12px; font-size:11px; margin-right:6px">{esc(k)} ({esc(v["status"])})</span>'
-        for k, v in kios_onchain.items()
-    ])
-
+    # ===== Kios panel =====
     kios_panel_html = ""
     if can_kios:
         kios_scanner = render_face_scanner_widget("kios", "Scan Wajah + Liveness", DB.challenges.issue_token(), multi_sample=False)
         kios_panel_html = f"""
         <div class="card">
-            <h3>1. Penebusan Pupuk di Kios (Non-Custodial ECDSA + Liveness)</h3>
-            <p style="font-size:11px; color:#0f766e; margin-top:-4px; margin-bottom:10px">
-                Zero-Trust PIN: Kunci &amp; tanda tangan ECDSA dihitung di browser klien; <strong>PIN tidak pernah dikirim ke server kios</strong>.
-            </p>
-            <form id="kios_tebus_form" method="POST" action="/kios/tebus" onsubmit="return signKiosRedemption(event)">
-                {kios_scanner}
-                <div class="grid-2" style="gap:10px">
-                    <div><label>NIK Petani</label><input id="kios_nik" name="nik" placeholder="7201020" required></div>
-                    <div><label>PIN Rahasia (Lokal di Browser)</label><input id="kios_pin" type="password" placeholder="123456" required></div>
-                </div>
-                <div class="grid-2" style="gap:10px">
-                    <div><label>ID Kios Penyalur</label><input id="kios_id" name="kios_id" value="KIOS_PALU_01" required></div>
-                    <div><label>Kode Seri Karung</label><input id="kios_karung" name="kode_karung" value="KRG-2026-001" required></div>
-                </div>
-                <input type="hidden" id="kios_pub_key" name="pub_key">
-                <input type="hidden" id="kios_tx_timestamp" name="tx_timestamp">
-                <input type="hidden" id="kios_farmer_signature" name="farmer_signature">
-                <button class="btn" type="submit" style="background:#16a34a">Tanda Tangani di Klien &amp; Tebus Pupuk</button>
+          <div class="card__header">
+            <div>
+              <h3 class="card__title">Penebusan Pupuk</h3>
+              <div class="card__subtitle">Non-custodial ECDSA · PIN tidak dikirim ke server</div>
+            </div>
+          </div>
+          <div class="card__body">
+            <form method="POST" action="/kios/tebus" onsubmit="return signKiosRedemption(event)">
+              {kios_scanner}
+              <div class="grid-2">
+                <div class="field"><label>NIK Petani</label><input id="kios_nik" name="nik" required></div>
+                <div class="field"><label>PIN Rahasia (lokal)</label><input id="kios_pin" type="password" required></div>
+              </div>
+              <div class="grid-2">
+                <div class="field"><label>ID Kios</label><input id="kios_id" name="kios_id" value="KIOS_PALU_01" required></div>
+                <div class="field"><label>Kode Karung</label><input id="kios_karung" name="kode_karung" value="KRG-2026-001" required></div>
+              </div>
+              <input type="hidden" id="kios_pub_key" name="pub_key">
+              <input type="hidden" id="kios_tx_timestamp" name="tx_timestamp">
+              <input type="hidden" id="kios_farmer_signature" name="farmer_signature">
+              <button type="submit" class="btn btn--success btn--block">Tanda Tangani &amp; Tebus</button>
             </form>
-        </div>
-        """
+          </div>
+        </div>"""
 
-    reg_scanner = render_face_scanner_widget("reg", "Scan Wajah + Liveness (3-Sample)", DB.challenges.issue_token(), multi_sample=True)
+    # ===== Registration =====
+    reg_scanner = render_face_scanner_widget("reg", "Scan Wajah + Liveness", DB.challenges.issue_token(), multi_sample=True)
     public_daftar_html = f"""
     <div class="card">
-        <h3>2. Pendaftaran Petani Mandiri (Publik Non-Custodial)</h3>
-        <p style="font-size:12px; color:#475569; margin-top:-4px; margin-bottom:10px">PIN diturunkan menjadi <code>pub_key</code> langsung di browser Anda; server hanya menerima kunci publik, HMAC NIK/KK, dan embedding 128-D.</p>
-        <form id="reg_farmer_form" method="POST" action="/petani/create" onsubmit="return deriveRegPubKey(event)">
-            {reg_scanner}
-            <div class="grid-2" style="gap:10px">
-                <div><label>NIK (Di-HMAC dengan Pepper)</label><input id="reg_nik" name="nik" placeholder="7201020" required></div>
-                <div><label>PIN Baru (Tidak Dikirim ke Server)</label><input id="reg_pin" type="password" placeholder="123456" required></div>
-            </div>
-            <div class="grid-2" style="gap:10px">
-                <div><label>No. Kartu Keluarga (Di-HMAC)</label><input name="no_kk" placeholder="7201000020" required></div>
-                <div><label>Nama Lengkap</label><input name="nama" placeholder="Jahes Haikal" required></div>
-            </div>
-            <div class="grid-2" style="gap:10px">
-                <div><label>ID Lahan</label><input name="id_lahan" placeholder="LHN-PALU-020" required></div>
-                <div><label>Kode Wilayah</label><input name="wilayah_kode" value="PALU" required></div>
-            </div>
-            <label>Pengajuan Kuota Musim Tanam (Kg)</label>
-            <input type="number" name="kuota" value="100" required>
-            <input type="hidden" id="reg_pub_key" name="pub_key">
-            <button class="btn" type="submit">Kirim Pendaftaran ke Supabase</button>
+      <div class="card__header">
+        <div>
+          <h3 class="card__title">Pendaftaran Petani Mandiri</h3>
+          <div class="card__subtitle">Kunci privat diturunkan di browser dari NIK + PIN</div>
+        </div>
+      </div>
+      <div class="card__body">
+        <form method="POST" action="/petani/create" onsubmit="return signRegFarmer(event)">
+          {reg_scanner}
+          <div class="grid-2">
+            <div class="field"><label>NIK</label><input id="reg_nik" name="nik" required></div>
+            <div class="field"><label>PIN (tidak dikirim)</label><input id="reg_pin" type="password" required></div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>No. Kartu Keluarga</label><input name="no_kk" required></div>
+            <div class="field"><label>Nama Lengkap</label><input name="nama" required></div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>ID Lahan</label><input id="reg_lahan" name="id_lahan" required></div>
+            <div class="field"><label>Kode Wilayah</label><input id="reg_wilayah" name="wilayah_kode" value="PALU" required></div>
+          </div>
+          <div class="field"><label>Kuota Musim Tanam (kg)</label><input type="number" id="reg_kuota" name="kuota" value="100" required></div>
+          <input type="hidden" id="reg_pub_key" name="pub_key">
+          <input type="hidden" id="reg_tx_timestamp" name="tx_timestamp">
+          <input type="hidden" id="reg_signature" name="reg_signature">
+          <button type="submit" class="btn btn--primary btn--block">Tanda Tangani &amp; Kirim</button>
         </form>
-    </div>
-    """
+      </div>
+    </div>"""
 
     top_forms_html = f'<div class="grid-2">{kios_panel_html}{public_daftar_html}</div>' if kios_panel_html else public_daftar_html
 
+    # ===== Dinas panel =====
     dinas_period_card = ""
     if can_dinas:
         next_period_num = current_period + 1
         dinas_period_card = f"""
         <div class="card">
-            <h3>4. Otoritas Dinas Pertanian (Batch Sync, Periode &amp; Kios)</h3>
-            <form method="POST" action="/merkle/sync" style="margin-bottom:12px">
-                <button class="btn" type="submit" style="background:#0d9488">Sinkronkan Merkle Root e-RDKK ke Blockchain (Batch)</button>
+          <div class="card__header">
+            <h3 class="card__title">Otoritas Dinas Pertanian</h3>
+          </div>
+          <div class="card__body">
+            <form method="POST" action="/merkle/sync">
+              <button type="submit" class="btn btn--primary btn--block">Sinkronkan Merkle Root (Batch)</button>
             </form>
+            <hr>
             <form method="POST" action="/set_period">
-                <div class="grid-2" style="gap:10px">
-                    <div><label>Nomor Periode Baru</label><input type="number" name="new_period" value="{next_period_num}" required></div>
-                    <div><label>Label Musim Tanam</label><input type="text" name="periode_label" value="2026-MT{next_period_num}" required></div>
-                </div>
-                <input name="new_merkle_root" placeholder="Merkle Root Baru (kosongkan untuk otomatis)">
-                <button class="btn" type="submit" style="background:#b45309">Sahkan Periode Baru (Reset Kuota O(1))</button>
+              <div class="grid-2">
+                <div class="field"><label>Periode Baru</label><input type="number" name="new_period" value="{next_period_num}" required></div>
+                <div class="field"><label>Label Musim</label><input type="text" name="periode_label" value="2026-MT{next_period_num}" required></div>
+              </div>
+              <div class="field"><label>Merkle Root (opsional)</label><input name="new_merkle_root" placeholder="Kosongkan untuk otomatis"></div>
+              <button type="submit" class="btn btn--warning btn--block">Sahkan Periode Baru</button>
             </form>
-            <hr style="margin:14px 0; border:none; border-top:1px solid #e2e8f0">
+            <hr>
             <form method="POST" action="/petani/update_kuota">
-                <div class="grid-2" style="gap:10px">
-                    <div><label>NIK Petani (Ubah Kuota)</label><input name="nik" placeholder="7201020" required></div>
-                    <div><label>Kuota Baru (Kg)</label><input type="number" name="kuota_baru" value="150" required></div>
-                </div>
-                <button class="btn" type="submit">Update Kuota ke Supabase &amp; Blockchain</button>
+              <div class="grid-2">
+                <div class="field"><label>NIK Petani</label><input name="nik" required></div>
+                <div class="field"><label>Kuota Baru (kg)</label><input type="number" name="kuota_baru" value="150" required></div>
+              </div>
+              <button type="submit" class="btn btn--primary btn--block">Update Kuota</button>
             </form>
-            <hr style="margin:14px 0; border:none; border-top:1px solid #e2e8f0">
+            <hr>
             <form method="POST" action="/kios/register">
-                <label>Daftarkan / Rotasi Kunci Kios On-Chain</label>
-                <div class="grid-2" style="gap:10px">
-                    <div><input name="kios_id" placeholder="ID Kios (misal KIOS_PALU_02)" required></div>
-                    <div><input name="wilayah_kode" value="PALU" required></div>
-                </div>
-                <input name="kios_pub_key" placeholder="Public Key Kios (66 char hex terkompresi)" required>
-                <button class="btn" type="submit" style="background:#0284c7">Daftarkan Kunci Publik Kios</button>
+              <div class="field"><label>ID Kios</label><input name="kios_id" required></div>
+              <div class="grid-2">
+                <div class="field"><label>Wilayah</label><input name="wilayah_kode" value="PALU" required></div>
+                <div class="field"><label>Public Key (66 hex)</label><input name="kios_pub_key" required></div>
+              </div>
+              <button type="submit" class="btn btn--primary btn--block">Daftarkan Kios</button>
             </form>
-            <form method="POST" action="/kios/revoke" style="margin-top:8px">
-                <div class="grid-2" style="gap:10px">
-                    <div><input name="kios_id" placeholder="ID Kios yang dicabut" required></div>
-                    <div><button class="btn" type="submit" style="background:#dc2626">Cabut Izin Kios</button></div>
-                </div>
+            <hr>
+            <form method="POST" action="/kios/revoke">
+              <div class="field"><label>ID Kios</label><input name="kios_id" required></div>
+              <button type="submit" class="btn btn--danger btn--block">Cabut Izin Kios</button>
             </form>
-        </div>
-        """
+          </div>
+        </div>"""
 
+    # ===== Governance =====
     available_voters = list(VALIDATOR_KEYS.keys()) or ["VAL_KEMENTAN", "VAL_PT_PUPUK", "VAL_DINAS_PERTANIAN"]
     default_voter = available_voters[0]
 
@@ -562,61 +1069,69 @@ def render_page(session: dict | None, msg: str = "", msg_type: str = "success") 
             quick_btn = ""
             if can_vote and VALIDATOR_KEYS and default_voter not in voters:
                 quick_btn = f"""
-                <form method="POST" action="/validator/vote" style="margin-top:6px">
-                    <input type="hidden" name="pengusul" value="{esc(default_voter)}">
-                    <input type="hidden" name="aksi" value="{esc(p_aksi)}">
-                    <input type="hidden" name="target_id" value="{esc(p_target)}">
-                    <input type="hidden" name="target_pub" value="{esc(p_pub)}">
-                    <button type="submit" style="background:#0f766e; color:white; border:none; padding:5px 10px; border-radius:5px; font-size:11px; font-weight:600; cursor:pointer">
-                        1-Klik Setujui sebagai {esc(default_voter)}
-                    </button>
-                </form>
-                """
-            prop_cards.append(f"<div style='margin-bottom:6px'>• <strong>{esc(prop_key)}</strong> — Suara: {len(voters)}/{quorum_needed} ({esc(', '.join(voters))}){quick_btn}</div>")
-        proposal_info = f"<div style='font-size:12px; color:#b45309; background:#fef3c7; padding:10px; border-radius:6px; margin-bottom:12px'><strong>Proposal Pending Kuorum:</strong><div style='margin-top:6px'>{''.join(prop_cards)}</div></div>"
+                <form method="POST" action="/validator/vote" style="margin:6px 0 0">
+                  <input type="hidden" name="pengusul" value="{esc(default_voter)}">
+                  <input type="hidden" name="aksi" value="{esc(p_aksi)}">
+                  <input type="hidden" name="target_id" value="{esc(p_target)}">
+                  <input type="hidden" name="target_pub" value="{esc(p_pub)}">
+                  <button type="submit" class="btn btn--success btn--sm">Setujui sebagai {esc(default_voter)}</button>
+                </form>"""
+            prop_cards.append(f"""
+            <div style="margin-bottom:8px">
+              <div><strong>{esc(prop_key)}</strong> — Suara {len(voters)}/{quorum_needed} <span class="muted small">({esc(', '.join(voters))})</span></div>
+              {quick_btn}
+            </div>""")
+        proposal_info = f'<div class="alert alert--warning" style="display:block"><strong>Proposal Pending:</strong>{"".join(prop_cards)}</div>'
 
     governance_cards = []
     if can_vote:
         voter_options = "".join([f'<option value="{esc(vid)}">{esc(vid)}</option>' for vid in available_voters])
         governance_cards.append(f"""
         <div class="card">
-            <h3>5A. Tata Kelola Konsorsium PoA (Voting Quorum &ge; {quorum_needed}/{active_vals_count})</h3>
+          <div class="card__header">
+            <div>
+              <h3 class="card__title">Tata Kelola Konsorsium PoA</h3>
+              <div class="card__subtitle">Kuorum ≥ {quorum_needed} dari {active_vals_count} validator</div>
+            </div>
+          </div>
+          <div class="card__body">
             {proposal_info}
             <form method="POST" action="/validator/vote">
-                <div class="grid-2" style="gap:10px">
-                    <div><label>Validator Pemilih</label><select name="pengusul">{voter_options}</select></div>
-                    <div><label>Aksi Quorum</label><select name="aksi"><option value="TAMBAH">TAMBAH Validator</option><option value="CABUT">CABUT Validator</option></select></div>
-                </div>
-                <div class="grid-2" style="gap:10px">
-                    <div><label>ID Target Validator</label><input name="target_id" placeholder="NODE_VM4" required></div>
-                    <div><label>Public Key Target</label><input name="target_pub" placeholder="02/03... (66 hex)"></div>
-                </div>
-                <button class="btn" type="submit" style="background:#0f766e">Kirim Suara Voting On-Chain</button>
+              <div class="grid-2">
+                <div class="field"><label>Validator Pemilih</label><select name="pengusul">{voter_options}</select></div>
+                <div class="field"><label>Aksi</label><select name="aksi"><option value="TAMBAH">TAMBAH</option><option value="CABUT">CABUT</option></select></div>
+              </div>
+              <div class="grid-2">
+                <div class="field"><label>Target ID</label><input name="target_id" required></div>
+                <div class="field"><label>Public Key Target</label><input name="target_pub"></div>
+              </div>
+              <button type="submit" class="btn btn--primary btn--block">Kirim Suara On-Chain</button>
             </form>
-        </div>
-        """)
+          </div>
+        </div>""")
 
     if can_pupuk:
         governance_cards.append("""
         <div class="card">
-            <h3>5B. Logistik Batch Produsen Pupuk (Cek Plafon Stok Wilayah)</h3>
+          <div class="card__header">
+            <h3 class="card__title">Logistik Produsen Pupuk</h3>
+          </div>
+          <div class="card__body">
             <form method="POST" action="/karung/distribusi">
-                <div class="grid-2" style="gap:10px">
-                    <div><label>Kode Seri / Rentang Karung</label><input name="kode_karung" placeholder="KRG-2026-005..KRG-2026-015" required></div>
-                    <div><label>Kios Tujuan</label><input name="kios_id" value="KIOS_PALU_01" required></div>
-                </div>
-                <div class="grid-2" style="gap:10px">
-                    <div><label>Jenis Pupuk</label><select name="jenis"><option value="UREA">UREA (50 kg)</option><option value="NPK">NPK Phonska (50 kg)</option><option value="ORGANIK">ORGANIK (40 kg)</option></select></div>
-                    <div><label>Berat per Karung (Kg)</label><input type="number" name="berat_kg" value="50" required></div>
-                </div>
-                <button class="btn" type="submit" style="background:#7c3aed">Catat Pengiriman Batch Karung</button>
+              <div class="field"><label>Kode Karung / Rentang</label><input name="kode_karung" placeholder="KRG-2026-005..KRG-2026-015" required></div>
+              <div class="field"><label>Kios Tujuan</label><input name="kios_id" value="KIOS_PALU_01" required></div>
+              <div class="grid-2">
+                <div class="field"><label>Jenis</label><select name="jenis"><option value="UREA">UREA</option><option value="NPK">NPK</option><option value="ORGANIK">ORGANIK</option></select></div>
+                <div class="field"><label>Berat / Karung (kg)</label><input type="number" name="berat_kg" value="50" required></div>
+              </div>
+              <button type="submit" class="btn btn--primary btn--block">Catat Pengiriman</button>
             </form>
-        </div>
-        """)
+          </div>
+        </div>""")
 
     right_gov_html = "".join(governance_cards)
     if dinas_period_card and right_gov_html:
-        pemerintah_governance_html = f'<div class="grid-2">{dinas_period_card}<div>{right_gov_html}</div></div>'
+        pemerintah_governance_html = f'<div class="grid-2">{dinas_period_card}<div class="stack">{right_gov_html}</div></div>'
     elif dinas_period_card:
         pemerintah_governance_html = dinas_period_card
     elif len(governance_cards) == 2:
@@ -624,883 +1139,716 @@ def render_page(session: dict | None, msg: str = "", msg_type: str = "success") 
     else:
         pemerintah_governance_html = right_gov_html
 
-    karung_section_html = f"""
-        <div class="card">
-            <h3>6. Pelacakan Rantai Pasok Karung Pupuk ({len(karung_onchain)} Karung Tercatat)</h3>
-            <table>
-                <thead><tr><th>Kode Karung</th><th>Jenis</th><th>Kios</th><th>Status</th><th>Penerima</th></tr></thead>
-                <tbody>{rows_karung}</tbody>
-            </table>
+    # ===== Chain ops =====
+    chain_ops_card = """
+    <div class="card">
+      <div class="card__header">
+        <div>
+          <h3 class="card__title">Verifikasi &amp; Replay</h3>
+          <div class="card__subtitle">Uji konsensus, integritas, dan pemulihan state</div>
         </div>
-    """
+      </div>
+      <div class="card__body">
+        <form method="POST" action="/verify-chain">
+          <button type="submit" class="btn btn--primary btn--block">Verifikasi Integritas Chain</button>
+        </form>
+        <form method="POST" action="/tamper-demo">
+          <button type="submit" class="btn btn--danger btn--block">Simulasi Tampering</button>
+        </form>
+        <form method="POST" action="/replay-chain">
+          <button type="submit" class="btn btn--success btn--block">Replay Chain &amp; Pulihkan DB</button>
+        </form>
+      </div>
+    </div>"""
 
-    tamper_card_html = """
-        <div class="card">
-            <h3>7. Uji Keamanan Integritas Rantai</h3>
-            <p style="font-size:13px; color:#475569; margin-top:0">
-                Uji deteksi manipulasi pada blok lama.
-            </p>
-            <form method="POST" action="/tamper-demo">
-                <button class="btn" type="submit" style="background:#dc2626">
-                    Jalankan Simulasi Tampering
-                </button>
-            </form>
+    # ===== Blocks =====
+    blocks_html = ""
+    for b in reversed(chain):
+        waktu = "Genesis Block" if b["timestamp"] == 0 else datetime.fromtimestamp(b["timestamp"]).strftime("%Y-%m-%d %H:%M:%S")
+        tx_summary = json.dumps(b["transactions_data"], indent=2)
+        sig_val = b.get("signature_validator") or b.get("signature") or "-"
+        blk_hash = b.get("hash", "-")
 
-            <hr style="margin:16px 0; border:0; border-top:1px solid #cbd5e1">
+        tx_badges_html = ""
+        if b["index"] == 0:
+            tx_badges_html = f'<div class="block__tx"><strong>Genesis</strong> · deploy contract <code>{esc(contract_addr)}</code></div>'
+        else:
+            for tx in b["transactions_data"]:
+                pelaku, rincian = deskripsi_transaksi(tx)
+                tx_badges_html += f"""
+                <div class="block__tx">
+                  <span class="badge badge--accent">{esc(pelaku)}</span>
+                  <span>{esc(rincian)}</span>
+                </div>"""
 
-            <h3>8. Verifikasi Chain</h3>
-            <p style="font-size:13px; color:#475569; margin-top:0">
-                Periksa hash, tanda tangan, transaksi, dan state pada seluruh blok.
-            </p>
-            <form method="POST" action="/chain/verify">
-                <button class="btn" type="submit">
-                    Verifikasi Chain
-                </button>
-            </form>
+        blocks_html += f"""
+        <div class="block">
+          <div class="block__head">
+            <div>
+              <strong>Blok #{b['index']}</strong>
+              <span class="muted small">· {esc(b['validator_id'])}</span>
+            </div>
+            <span class="mono small muted">{esc(waktu)}</span>
+          </div>
+          <div class="block__meta">
+            hash <code>{esc(blk_hash[:28])}...</code> · prev <code>{esc(b['previous_hash'][:28])}...</code><br>
+            merkle <code>{esc(b['merkle_root'][:28])}...</code> · state <code>{esc(b['state_root'][:28])}...</code><br>
+            sig <code>{esc(sig_val[:16])}...</code>
+          </div>
+          {tx_badges_html}
+          <details>
+            <summary>Raw JSON · {len(b['transactions_data'])} transaksi</summary>
+            <pre>{esc(tx_summary)}</pre>
+          </details>
+        </div>"""
+
+    blocks_card = f"""
+    <div class="card">
+      <div class="card__header">
+        <div>
+          <h3 class="card__title">Block Explorer</h3>
+          <div class="card__subtitle">SQLite WAL Ledger · {len(chain)} blok</div>
         </div>
-    """
+      </div>
+      <div class="card__body">
+        {blocks_html}
+      </div>
+    </div>"""
 
-    node_role_badge = f"VALIDATOR AKTIF ({esc(active_val_id)})" if is_node_validator else "FULL NODE / OBSERVER"
+    # ===== Badges strip =====
+    val_badges = " ".join([
+        f'<span class="badge {"badge--success" if v["status"]=="ACTIVE" else "badge--neutral"}">{esc(k)} · {esc(v["status"])}</span>'
+        for k, v in validators_onchain.items()
+    ]) or '<span class="muted small">—</span>'
 
+    kios_badges = " ".join([
+        f'<span class="badge {"badge--accent" if v["status"]=="ACTIVE" else "badge--danger"}">{esc(k)} · {esc(v["status"])}</span>'
+        for k, v in kios_onchain.items()
+    ]) or '<span class="muted small">—</span>'
+
+    node_role_badge = f'VALIDATOR ({esc(active_val_id)})' if is_node_validator else 'OBSERVER'
+
+    # ===== Compose =====
     return f"""<!DOCTYPE html>
 <html lang="id">
 <head>
-    <meta charset="UTF-8">
-    <title>e-RDKK Hardened Blockchain &amp; Biometric System</title>
-    <script defer src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"></script>
-    <style>
-        body {{ font-family: system-ui, -apple-system, sans-serif; background:#f1f5f9; color:#0f172a; margin:0; padding:24px; }}
-        .container {{ max-width:1200px; margin:0 auto; }}
-        .card {{ background:white; border-radius:12px; padding:20px; box-shadow:0 1px 3px rgba(0,0,0,0.1); margin-bottom:20px; }}
-        .grid-2 {{ display:grid; grid-template-columns:1fr 1fr; gap:20px; }}
-        h1, h2, h3 {{ margin-top:0; }}
-        label {{ display:block; font-size:13px; font-weight:600; margin-bottom:4px; color:#334155; }}
-        input, select {{ width:100%; padding:8px 10px; border:1px solid #cbd5e1; border-radius:6px; margin-bottom:10px; box-sizing:border-box; }}
-        button.btn {{ background:#2563eb; color:white; border:none; padding:10px 16px; border-radius:6px; font-weight:600; cursor:pointer; width:100%; }}
-        button.btn:hover {{ background:#1d4ed8; }}
-        table {{ width:100%; border-collapse:collapse; font-size:13px; }}
-        th, td {{ text-align:left; padding:10px; border-bottom:1px solid #e2e8f0; }}
-        th {{ background:#f8fafc; color:#475569; }}
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>e-RDKK Portal</title>
+  <script defer src="https://cdn.jsdelivr.net/npm/@vladmandic/face-api/dist/face-api.js"></script>
+  <style>{_UI_CSS}</style>
 </head>
 <body>
+<header class="app-header">
+  <div class="app-header__inner">
+    <div class="app-header__brand">
+      <div class="app-header__logo">eR</div>
+      <div>
+        <div class="app-header__title">e-RDKK Portal</div>
+        <div class="small muted" style="font-size:11px">Flask · PoA · ECDSA · Liveness</div>
+      </div>
+    </div>
+    <div class="app-header__meta">
+      Node <strong>{esc(connected_node_id)}</strong> · Blok <strong>{len(chain)}</strong>
+      · Mempool <strong>{mempool_size}</strong> · Peers <strong>{peers_count}</strong>
+      · Slot <strong>{slot_duration}s</strong><br>
+      <code>{esc(contract_addr[:14])}...</code> · root <code>{esc(erdkk_root[:14])}...</code>
+    </div>
+  </div>
+</header>
 <div class="container">
-    <div class="card" style="background:#0f172a; color:white">
-        <div style="display:flex; justify-content:space-between; align-items:center">
-            <div>
-                <h1 style="margin-bottom:4px">Sistem Penyaluran Pupuk Bersubsidi e-RDKK</h1>
-                <div style="color:#94a3b8; font-size:14px">Zero-Trust Client Signing + 1:N Liveness Face Biometrics + Hybrid Anchoring PoA</div>
-                <div style="margin-top:8px">
-                    <span style="background:#1e293b; color:#fde047; padding:3px 10px; border-radius:6px; font-size:12px; font-weight:600; margin-right:6px">Periode: {esc(periode_label)} (#{current_period})</span>
-                    <span style="background:#1e293b; color:#38bdf8; padding:3px 10px; border-radius:6px; font-size:12px; font-weight:600; margin-right:6px">Portal: {esc(WEB_ROLE)}</span>
-                    <span style="background:#1e293b; color:#a7f3d0; padding:3px 10px; border-radius:6px; font-size:12px; font-weight:600; margin-right:6px">Node: {node_role_badge}</span>
-                    <span style="background:#1e293b; color:#c4b5fd; padding:3px 10px; border-radius:6px; font-size:12px; font-weight:600">DB: {esc(db_mode_label)}</span>
-                </div>
-            </div>
-            <div style="text-align:right">
-                <div style="font-size:13px; color:#38bdf8">Total Blok: <strong>{len(chain)}</strong> | Mempool: <strong>{mempool_size}</strong> | Peers: <strong>{peers_count}</strong></div>
-                <div style="font-size:11px; color:#94a3b8; margin-top:4px">On-Chain e-RDKK Root: <code>{esc(erdkk_root[:24])}...</code></div>
-                <div style="font-size:11px; color:#a7f3d0; margin-top:2px">Node ({esc(connected_node_id)}) PubKey: <code>{esc(connected_node_pub[:26])}...</code></div>
-            </div>
-        </div>
-        <div style="margin-top:14px; padding-top:12px; border-top:1px solid #1e293b; display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px">
-            <div><span style="font-size:12px; color:#94a3b8; margin-right:8px">Validator PoA:</span> {val_badges}</div>
-            <div><span style="font-size:12px; color:#94a3b8; margin-right:8px">Kios Terdaftar:</span> {kios_badges}</div>
-        </div>
-    </div>
+  <div class="meta-strip">
+    <div class="meta-strip__item">Periode <strong>{esc(periode_label)}</strong> <span class="muted">#{current_period}</span></div>
+    <div class="meta-strip__item">Portal <strong>{esc(WEB_ROLE)}</strong></div>
+    <div class="meta-strip__item">Node <strong>{node_role_badge}</strong></div>
+    <div class="meta-strip__item">DB <strong>{esc(db_mode_label)}</strong></div>
+    <div class="meta-strip__item" style="margin-left:auto">Validator: {val_badges}</div>
+    <div class="meta-strip__item">Kios: {kios_badges}</div>
+  </div>
 
-    {auth_bar_html}
-    {alert_html}
-    {sync_banner_html}
-    {pending_panel_html}
-    {top_forms_html}
+  {auth_bar_html}
+  {alert_html}
+  {sync_banner_html}
+  {pending_panel_html}
+  {top_forms_html}
+  {farmers_card}
+  {riwayat_kuota_html}
+  {pemerintah_governance_html}
+  <div class="grid-2">{karung_card}{chain_ops_card}</div>
+  {blocks_card}
 
-    <div class="card">
-        <h3>3. Data Penerima Subsidi Terverifikasi — Periode {esc(periode_label)} (HMAC-SHA256 + Pepper)</h3>
-        <table>
-            <thead>
-                <tr>
-                    <th>HMAC Identitas (Off-Chain)</th>
-                    <th>Nama &amp; Lahan</th>
-                    <th>Pseudonim Public Key (On-Chain)</th>
-                    <th>Sisa Kuota ({esc(periode_label)})</th>
-                    <th>Status</th>
-                    <th>Aksi</th>
-                </tr>
-            </thead>
-            <tbody>{rows_petani}</tbody>
-        </table>
-    </div>
-
-    {pemerintah_governance_html}
-    <div class="grid-2">{karung_section_html}{tamper_card_html}</div>
-
-    <div class="card">
-        <h3>9. Blockchain Explorer (SQLite WAL Ledger Terdistribusi)</h3>
-        {blocks_html}
-    </div>
 </div>
 
-<script>
-const SECP_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2Fn;
-const SECP_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141n;
-const SECP_GX = 0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798n;
-const SECP_GY = 0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8n;
-
-function mod(a, m) {{ const r = a % m; return r >= 0n ? r : r + m; }}
-function modInv(a, m) {{
-    let [t, newT] = [0n, 1n], [r, newR] = [m, mod(a, m)];
-    while (newR !== 0n) {{
-        const q = r / newR;
-        [t, newT] = [newT, t - q * newT];
-        [r, newR] = [newR, r - q * newR];
-    }}
-    return mod(t, m);
-}}
-function ptAdd(P, Q) {{
-    if (!P) return Q; if (!Q) return P;
-    if (P[0] === Q[0]) {{
-        if (P[1] !== Q[1]) return null;
-        const lam = mod(3n * P[0] * P[0] * modInv(2n * P[1], SECP_P), SECP_P);
-        const rx = mod(lam * lam - 2n * P[0], SECP_P);
-        return [rx, mod(lam * (P[0] - rx) - P[1], SECP_P)];
-    }}
-    const lam = mod((Q[1] - P[1]) * modInv(Q[0] - P[0], SECP_P), SECP_P);
-    const rx = mod(lam * lam - P[0] - Q[0], SECP_P);
-    return [rx, mod(lam * (P[0] - rx) - P[1], SECP_P)];
-}}
-function ptMul(k, P = [SECP_GX, SECP_GY]) {{
-    let R = null, A = P, d = k;
-    while (d > 0n) {{
-        if (d & 1n) R = ptAdd(R, A);
-        A = ptAdd(A, A);
-        d >>= 1n;
-    }}
-    return R;
-}}
-async function sha256Hex(str) {{
-    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
-    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
-}}
-async function deriveClientFarmerKeypair(nik, pin) {{
-    const seedHex = await sha256Hex('ERDKK_FARMER_SEED:' + nik.trim() + ':' + pin.trim());
-    const privInt = (BigInt('0x' + seedHex) % (SECP_N - 1n)) + 1n;
-    const pubPt = ptMul(privInt);
-    const prefix = (pubPt[1] % 2n === 0n) ? '02' : '03';
-    const pubHex = prefix + pubPt[0].toString(16).padStart(64, '0');
-    return {{ privInt, pubHex }};
-}}
-function intToDerBytes(n) {{
-    let hex = n.toString(16);
-    if (hex.length % 2) hex = '0' + hex;
-    const bytes = hex.match(/.{{2}}/g).map(h => parseInt(h, 16));
-    if (bytes[0] & 0x80) bytes.unshift(0x00);
-    return bytes;
-}}
-async function signEcdsaDerHex(privInt, message) {{
-    const zHex = await sha256Hex(message);
-    const z = BigInt('0x' + zHex);
-    const kHex = await sha256Hex(privInt.toString(16).padStart(64, '0') + ':' + zHex);
-    const k = (BigInt('0x' + kHex) % (SECP_N - 1n)) + 1n;
-    const R = ptMul(k);
-    const r = mod(R[0], SECP_N);
-    let s = mod(modInv(k, SECP_N) * (z + r * privInt), SECP_N);
-    if (s > SECP_N / 2n) s = SECP_N - s;
-    const rDer = intToDerBytes(r);
-    const sDer = intToDerBytes(s);
-    const seqLen = 2 + rDer.length + 2 + sDer.length;
-    const der = [0x30, seqLen, 0x02, rDer.length, ...rDer, 0x02, sDer.length, ...sDer];
-    return der.map(b => b.toString(16).padStart(2, '0')).join('');
-}}
-
-async function deriveRegPubKey(ev) {{
-    ev.preventDefault();
-    const nik = document.getElementById('reg_nik').value;
-    const pin = document.getElementById('reg_pin').value;
-    if (pin.trim().length < 4) {{ alert('PIN minimal 4 karakter.'); return false; }}
-    const kp = await deriveClientFarmerKeypair(nik, pin);
-    document.getElementById('reg_pub_key').value = kp.pubHex;
-    document.getElementById('reg_pin').value = '';
-    ev.target.submit();
-    return true;
-}}
-
-async function signKiosRedemption(ev) {{
-    ev.preventDefault();
-    const nik = document.getElementById('kios_nik').value.trim();
-    const pin = document.getElementById('kios_pin').value.trim();
-    const kiosId = document.getElementById('kios_id').value.trim();
-    const karungRaw = document.getElementById('kios_karung').value;
-    const karungList = karungRaw.split(',').map(s => s.trim()).filter(Boolean);
-    if (!karungList.length || pin.length < 4) {{
-        alert('Lengkapi PIN dan kode karung terlebih dahulu.');
-        return false;
-    }}
-
-    const kp = await deriveClientFarmerKeypair(nik, pin);
-    const infoResp = await fetch('/api/farmer-nonce?pub_key=' + encodeURIComponent(kp.pubHex) + '&karung=' + encodeURIComponent(karungList.join(',')));
-    const info = await infoResp.json();
-    if (info.status !== 'OK') {{
-        alert(info.error || 'Gagal memeriksa nonce/karung.');
-        return false;
-    }}
-
-    const ts = (Date.now() / 1000).toFixed(3);
-    const signStr = kp.pubHex + ':' + info.total_kg + ':' + kiosId + ':' + karungList.join(',') + ':' + info.nonce + ':' + ts;
-    const sigHex = await signEcdsaDerHex(kp.privInt, signStr);
-
-    document.getElementById('kios_pub_key').value = kp.pubHex;
-    document.getElementById('kios_tx_timestamp').value = ts;
-    document.getElementById('kios_farmer_signature').value = sigHex;
-    document.getElementById('kios_pin').value = '';
-    ev.target.submit();
-    return true;
-}}
-
-const MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model/';
-const activeStreams = {{}};
-const detectTimers = {{}};
-let faceModelsLoaded = false;
-
-async function ensureFaceModels(badge) {{
-    if (faceModelsLoaded) return true;
-    if (typeof faceapi === 'undefined') {{
-        alert('Library face-api.js belum siap. Periksa koneksi internet.');
-        return false;
-    }}
-    try {{
-        if (badge) {{ badge.textContent = 'Memuat Model AI...'; }}
-        await Promise.all([
-            faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
-            faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
-            faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
-            faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
-        ]);
-        faceModelsLoaded = true;
-        return true;
-    }} catch (err) {{
-        alert('Gagal memuat model AI wajah: ' + err.message);
-        return false;
-    }}
-}}
-
-async function startFaceCam(prefix) {{
-    const video = document.getElementById(prefix + '_video');
-    const overlay = document.getElementById(prefix + '_overlay');
-    const badge = document.getElementById(prefix + '_status');
-    if (!(await ensureFaceModels(badge))) return;
-
-    try {{
-        if (detectTimers[prefix]) clearInterval(detectTimers[prefix]);
-        if (activeStreams[prefix]) activeStreams[prefix].getTracks().forEach(t => t.stop());
-        const stream = await navigator.mediaDevices.getUserMedia({{ video: {{ facingMode: 'user', width: 640, height: 480 }}, audio: false }});
-        activeStreams[prefix] = stream;
-        video.srcObject = stream;
-        badge.textContent = 'Kamera Aktif — Pastikan Hanya 1 Wajah di Layar';
-        badge.style.background = '#dbeafe';
-        badge.style.color = '#1e40af';
-
-        detectTimers[prefix] = setInterval(async () => {{
-            if (!video.videoWidth || video.paused) return;
-            overlay.width = video.videoWidth;
-            overlay.height = video.videoHeight;
-            const ctx = overlay.getContext('2d');
-            ctx.clearRect(0, 0, overlay.width, overlay.height);
-            const dets = await faceapi.detectAllFaces(video, new faceapi.TinyFaceDetectorOptions({{ inputSize: 320, scoreThreshold: 0.5 }})).withFaceLandmarks();
-            dets.forEach((det, idx) => {{
-                const box = det.detection.box;
-                ctx.strokeStyle = dets.length === 1 ? '#22c55e' : '#ef4444';
-                ctx.lineWidth = 3;
-                ctx.strokeRect(box.x, box.y, box.width, box.height);
-                if (idx === 0) faceapi.draw.drawFaceLandmarks(overlay, det);
-            }});
-        }}, 250);
-    }} catch (err) {{
-        alert('Gagal membuka webcam: ' + err.message);
-    }}
-}}
-
-function calcNoseYawRatio(landmarks) {{
-    const pts = landmarks.positions;
-    const leftCheek = pts[1].x;
-    const rightCheek = pts[15].x;
-    const noseTip = pts[30].x;
-    const span = Math.max(1, rightCheek - leftCheek);
-    return (noseTip - leftCheek) / span;
-}}
-
-async function captureFaceWithLiveness(prefix, multiSample) {{
-    const video = document.getElementById(prefix + '_video');
-    const badge = document.getElementById(prefix + '_status');
-    if (!video.videoWidth) {{ alert('Klik "1. Buka Kamera" terlebih dahulu.'); return; }}
-    if (!(await ensureFaceModels(badge))) return;
-
-    badge.textContent = 'Uji Liveness: Gerakkan Kepala...';
-    const samples = [];
-    const yawRatios = [];
-    const framesToCapture = multiSample ? 5 : 4;
-
-    for (let i = 0; i < framesToCapture; i++) {{
-        const dets = await faceapi
-            .detectAllFaces(video, new faceapi.SsdMobilenetv1Options({{ minConfidence: 0.6 }}))
-            .withFaceLandmarks()
-            .withFaceDescriptors();
-
-        if (dets.length > 1) {{
-            document.getElementById(prefix + '_liveness_ok').value = '0';
-            badge.textContent = 'Gagal: Terdeteksi Lebih dari 1 Wajah';
-            badge.style.background = '#fee2e2';
-            badge.style.color = '#991b1b';
-            alert('Terdeteksi ' + dets.length + ' wajah di kamera. Pastikan hanya 1 orang berada di depan kamera saat memindai.');
-            return;
-        }}
-        if (dets.length === 1 && dets[0].descriptor) {{
-            samples.push(dets[0].descriptor);
-            yawRatios.push(calcNoseYawRatio(dets[0].landmarks));
-        }}
-        await new Promise(r => setTimeout(r, 220));
-    }}
-
-    if (samples.length < 2) {{
-        alert('Wajah tidak terdeteksi konsisten. Pastikan pencahayaan cukup.');
-        return;
-    }}
-
-    const yawDelta = Math.max(...yawRatios) - Math.min(...yawRatios);
-    if (yawDelta < 0.035) {{
-        document.getElementById(prefix + '_liveness_ok').value = '0';
-        badge.textContent = 'Liveness Gagal (Foto Statis Terdeteksi)';
-        badge.style.background = '#fee2e2';
-        badge.style.color = '#991b1b';
-        alert('Uji Liveness gagal: Tidak terdeteksi gerakan kepala (delta: ' + yawDelta.toFixed(3) + '). Gerakkan wajah sedikit ke kiri/kanan saat memindai.');
-        return;
-    }}
-
-    const avg = new Float32Array(128);
-    for (const s of samples) {{
-        for (let j = 0; j < 128; j++) avg[j] += s[j] / samples.length;
-    }}
-    let norm = 0;
-    for (let j = 0; j < 128; j++) norm += avg[j] * avg[j];
-    norm = Math.sqrt(norm) || 1;
-    for (let j = 0; j < 128; j++) avg[j] /= norm;
-
-    const code = 'FACEEMB1:' + Array.from(avg).map(v => Number(v).toFixed(5)).join(',');
-    document.getElementById(prefix + '_face_code').value = code;
-    document.getElementById(prefix + '_liveness_ok').value = '1';
-    badge.textContent = 'Liveness & Biometrik 128-D Terkunci';
-    badge.style.background = '#dcfce7';
-    badge.style.color = '#166534';
-}}
-</script>
+<script>{_UI_JS}</script>
 </body>
 </html>"""
 
 
-class WebCRUDHandler(BaseHTTPRequestHandler):
-    def log_message(self, format, *args):
-        pass
+# ========================= ROUTES =========================
+@app.get("/favicon.ico")
+def favicon():
+    return "", 204
 
-    def _current_session(self) -> dict | None:
-        return verify_session_cookie(self.headers.get("Cookie", ""))
 
-    def _redirect(self, msg: str, msg_type: str = "success", extra_cookie: str = ""):
-        q = urllib.parse.urlencode({"msg": msg, "type": msg_type})
-        self.send_response(303)
-        if extra_cookie:
-            self.send_header("Set-Cookie", extra_cookie)
-        self.send_header("Location", f"/?{q}")
-        self.end_headers()
+@app.get("/")
+def index():
+    msg = request.args.get("msg", "")
+    msg_type = request.args.get("type", "success")
+    return render_page(current_session(), msg=msg, msg_type=msg_type)
 
-    def _send_json(self, payload: dict, status: int = 200):
-        body = json.dumps(payload).encode("utf-8")
-        try:
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
 
-    def _kirim_merkle_root_onchain(self, new_root: str, aktor_label: str) -> tuple[bool, str]:
-        dinas_hex = get_dinas_priv_hex()
-        if not dinas_hex:
-            return False, "Private key Dinas Pertanian tidak tersedia di server ini."
-        ts = time.time()
-        dinas_priv = load_private_key_from_hex(dinas_hex)
-        sig = sign_data_ecc(dinas_priv, f"MERKLE:{new_root}:{ts}")
-        del dinas_priv
+@app.get("/api/farmer-nonce")
+def api_farmer_nonce():
+    pub_key = request.args.get("pub_key", "").strip()
+    karung_raw = request.args.get("karung", "")
+    karung_list = expand_kode_karung(karung_raw)
+
+    oc = send_tcp_request(NODE_ADDR, {"action": "CEK_KUOTA", "pub_key": pub_key})
+    total_kg = 0
+    for kode in karung_list:
+        krg = send_tcp_request(NODE_ADDR, {"action": "CEK_KARUNG", "kode_karung": kode})
+        if krg.get("status") != "OK":
+            return jsonify({"status": "ERROR", "error": krg.get("error", "Karung tidak valid")}), 400
+        total_kg += int(krg["berat_kg"])
+    return jsonify({"status": "OK", "nonce": oc.get("nonce", 0), "total_kg": total_kg})
+
+
+@app.get("/api/contract/read")
+def api_contract_read():
+    fn = request.args.get("fn", "read_contract_info").strip()
+    payload = {"action": "CONTRACT_READ", "function": fn}
+    if request.args.get("pub_key"):
+        payload["pub_key"] = request.args.get("pub_key", "").strip()
+    if request.args.get("kode_karung"):
+        payload["kode_karung"] = request.args.get("kode_karung", "").strip()
+    res = send_tcp_request(NODE_ADDR, payload)
+    return jsonify(res), (200 if res.get("status") == "OK" else 400)
+
+
+@app.post("/login")
+def login():
+    form = get_form_data()
+    uname = form.get("username", "").strip()
+    pwd = form.get("password", "").strip()
+    acct = PORTAL_ACCOUNTS.get(uname)
+    if not acct or not acct["password"] or not hmac.compare_digest(acct["password"], pwd):
+        return redirect_with_msg("Login gagal: Username/password salah atau akun belum dikonfigurasi di .env.", "error")
+    if WEB_ROLE != "ALL" and acct["role"] not in ("ALL", WEB_ROLE):
+        return redirect_with_msg(f"Akun {uname} tidak memiliki izin akses pada portal {WEB_ROLE}.", "error")
+    token = build_session_token(uname, acct["role"])
+    return redirect_with_msg(f"Selamat datang, {acct['label']}!", "success", set_token=token)
+
+
+@app.post("/logout")
+def logout():
+    return redirect_with_msg("Sesi instansi berhasil ditutup.", "success", clear_cookie=True)
+
+
+@app.route("/petani/create", methods=["POST"])
+@app.route("/api/farmers/register", methods=["POST"])
+def create_petani():
+    form = get_form_data()
+    is_api = request.path == "/api/farmers/register"
+    try:
+        nama_petani = form["nama"].strip()
+        liveness_ok = str(form.get("liveness_ok", "1")) == "1"
+        ok, rec_or_err = DB.validasi_calon_petani(
+            nik=form["nik"].strip(),
+            no_kk=form["no_kk"].strip(),
+            nama=nama_petani,
+            id_lahan=form["id_lahan"].strip(),
+            wilayah_kode=form.get("wilayah_kode", "PALU").strip(),
+            face_code=form["face_code"].strip(),
+            pub_key=form.get("pub_key", "").strip(),
+            pin=form.get("pin", "").strip(),
+            challenge_token=form.get("challenge_token", "").strip(),
+            liveness_ok=liveness_ok,
+            kuota_awal_kg=int(form.get("kuota", "100")),
+            status_awal="PENDING",
+        )
+        if not ok:
+            return (jsonify({"status": "ERROR", "error": rec_or_err}), 400) if is_api else redirect_with_msg(rec_or_err, "error")
+
+        rec = rec_or_err
+        tx_ts = float(form.get("tx_timestamp") or time.time())
+        reg_sig = form.get("reg_signature", "").strip()
+
+        if not reg_sig and form.get("pin", "").strip():
+            from core.crypto_utils import derive_farmer_keypair
+            priv_tmp, _ = derive_farmer_keypair(form["nik"].strip(), form["pin"].strip())
+            reg_msg = f"REG_PETANI:{rec['pub_key']}:{rec['id_lahan']}:{rec['wilayah_kode']}:{rec['kuota_awal_kg']}:{tx_ts}"
+            reg_sig = sign_data_ecc(priv_tmp, reg_msg)
+            del priv_tmp
 
         tx = {
-            "tipe": "UPDATE_MERKLE_ROOT",
-            "aktor": aktor_label,
-            "validator_pengirim": "VAL_DINAS_PERTANIAN",
-            "new_merkle_root": new_root,
-            "total_kuota_terdaftar_kg": DB.total_kuota_disetujui(),
+            "tipe": "REGISTER_PETANI",
+            "aktor": f"Pendaftaran: {rec['nama']}",
+            "nik_hash": rec["nik_hash"],
+            "kk_hash": rec["kk_hash"],
+            "nama": rec["nama"],
+            "id_lahan": rec["id_lahan"],
+            "wilayah_kode": rec["wilayah_kode"],
+            "pub_key": rec["pub_key"],
+            "face_code": rec["face_code"],
+            "kuota_awal_kg": rec["kuota_awal_kg"],
+            "created_at": rec["created_at"],
+            "timestamp": tx_ts,
+            "signature": reg_sig,
+        }
+        node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
+        if node_res.get("status") != "OK":
+            err = node_res.get("error", "Pendaftaran ditolak oleh node blockchain.")
+            return (jsonify({"status": "ERROR", "error": err}), 400) if is_api else redirect_with_msg(err, "error")
+
+        DB.simpan_record_petani(rec)
+        msg_ok = f"Pendaftaran {nama_petani} tercatat di Blockchain (REGISTER_PETANI) & DB Off-Chain sebagai PENDING."
+        return (jsonify({"status": "OK", "message": msg_ok}), 201) if is_api else redirect_with_msg(msg_ok)
+    except Exception as e:
+        return (jsonify({"status": "ERROR", "error": str(e)}), 400) if is_api else redirect_with_msg(f"Terjadi kesalahan: {e}", "error")
+
+
+@app.post("/petani/approve")
+def approve_petani():
+    session = current_session()
+    if not has_permission(session, ("DINAS",)):
+        return redirect_with_msg("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
+    form = get_form_data()
+    farmer_id = form["farmer_id"].strip()
+
+    ok_prev, prev_info = DB.preview_merkle_setelah_perubahan(farmer_id, by_id=True, new_status="APPROVED")
+    if not ok_prev:
+        return redirect_with_msg(prev_info, "error")
+
+    target = prev_info["target"]
+    new_root = prev_info["new_root"]
+    dinas_hex = get_dinas_priv_hex()
+    if not dinas_hex:
+        return redirect_with_msg("Private key Dinas Pertanian tidak tersedia.", "error")
+
+    ts = time.time()
+    dinas_priv = load_private_key_from_hex(dinas_hex)
+    sig = sign_data_ecc(dinas_priv, f"APPROVE_PETANI:{target['pub_key']}:{new_root}:{ts}")
+    del dinas_priv
+
+    tx = {
+        "tipe": "APPROVE_PETANI",
+        "aktor": f"Dinas Pertanian (Approve: {target['nama']})",
+        "validator_pengirim": "VAL_DINAS_PERTANIAN",
+        "nama_petani": target["nama"],
+        "pub_key": target["pub_key"],
+        "new_merkle_root": new_root,
+        "total_kuota_terdaftar_kg": prev_info["total_kuota_kg"],
+        "timestamp": ts,
+        "signature": sig,
+    }
+    node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
+    if node_res.get("status") != "OK":
+        return redirect_with_msg(f"Gagal approve on-chain (DB tidak diubah): {node_res.get('error')}", "error")
+
+    DB.setujui_petani(farmer_id)
+    return redirect_with_msg(f"Petani {target['nama']} disetujui (APPROVED) di Blockchain & DB Off-Chain (Root: {new_root[:16]}...)!")
+
+
+@app.post("/petani/approve_batch_all")
+def approve_batch_all():
+    session = current_session()
+    if not has_permission(session, ("DINAS",)):
+        return redirect_with_msg("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
+    pending_list = DB.list_semua_petani(status="PENDING")
+    if not pending_list:
+        return redirect_with_msg("Tidak ada antrean petani berstatus PENDING.", "error")
+
+    semua = DB.list_semua_petani()
+    pending_ids = {str(p["id"]) for p in pending_list}
+    approved_pubs = []
+    for f in semua:
+        if str(f["id"]) in pending_ids:
+            f["status"] = "APPROVED"
+            approved_pubs.append(f["pub_key"])
+    approved_all = [f for f in semua if f["status"] == "APPROVED"]
+    new_root, _ = DB._hitung_merkle_dari_daftar(approved_all)
+
+    synced, info = kirim_merkle_root_onchain(
+        new_root, f"Dinas Pertanian (Batch Approval {len(pending_list)} Petani)", approved_pubs=approved_pubs
+    )
+    if not synced:
+        return redirect_with_msg(f"Gagal batch approval ke node (DB tidak diubah): {info}", "error")
+
+    for pf in pending_list:
+        DB._update_row_by_id(pf["id"], {"status": "APPROVED"})
+    DB.bangun_merkle_tree(simpan_proof_ke_db=True)
+    return redirect_with_msg(f"{len(pending_list)} petani disetujui sekaligus & Merkle Root ({new_root[:16]}...) dikunci on-chain!")
+
+
+@app.post("/merkle/sync")
+def merkle_sync():
+    session = current_session()
+    if not has_permission(session, ("DINAS",)):
+        return redirect_with_msg("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
+    approved_pubs = [f["pub_key"] for f in DB.list_semua_petani(status="APPROVED")]
+    new_root, _ = DB.bangun_merkle_tree(simpan_proof_ke_db=True)
+    synced, info = kirim_merkle_root_onchain(new_root, "Dinas Pertanian (Batch Anchoring Merkle Root)", approved_pubs=approved_pubs)
+    if not synced:
+        return redirect_with_msg(info, "error")
+    return redirect_with_msg(f"Batch Merkle Root ({new_root[:20]}...) dikirim ke Mempool dalam 1 transaksi!")
+
+
+@app.post("/kios/tebus")
+def kios_tebus():
+    session = current_session()
+    if not has_permission(session, ("DISTRIBUTOR",)):
+        return redirect_with_msg("Akses ditolak: Login sebagai Operator Kios terlebih dahulu.", "error")
+
+    form = get_form_data()
+    nik = form["nik"].strip()
+    face_code = form["face_code"].strip()
+    kios_id = form["kios_id"].strip()
+    karung_list = expand_kode_karung(form["kode_karung"])
+    client_pub_key = form.get("pub_key", "").strip()
+    client_ts = float(form.get("tx_timestamp", "0"))
+    sig_petani = form.get("farmer_signature", "").strip()
+    liveness_ok = str(form.get("liveness_ok", "0")) == "1"
+
+    if not client_pub_key or not sig_petani or client_ts <= 0:
+        return redirect_with_msg("Tanda tangan ECDSA sisi klien tidak lengkap.", "error")
+
+    chain_info = send_tcp_request(NODE_ADDR, {"action": "GET_CHAIN"})
+    onchain_root = chain_info.get("current_state", {}).get("erdkk_merkle_root", "")
+
+    ok, tiket = DB.terbitkan_tiket_oracle_biometrik(
+        nik=nik,
+        live_face_code=face_code,
+        kios_id=kios_id,
+        kios_priv_hex=KIOS_PRIV_HEX,
+        onchain_merkle_root=onchain_root,
+        challenge_token=form.get("challenge_token", "").strip(),
+        liveness_ok=liveness_ok,
+        client_timestamp=client_ts,
+    )
+    if not ok:
+        return redirect_with_msg(tiket, "error")
+
+    petani = tiket["petani"]
+    if petani["pub_key"] != client_pub_key:
+        return redirect_with_msg("PIN salah: Public Key klien tidak cocok dengan pemilik NIK.", "error")
+
+    info_oc = send_tcp_request(NODE_ADDR, {"action": "CEK_KUOTA", "pub_key": client_pub_key})
+    nonce = info_oc.get("nonce", 0)
+
+    total_kg = 0
+    for kode in karung_list:
+        krg = send_tcp_request(NODE_ADDR, {"action": "CEK_KARUNG", "kode_karung": kode})
+        if krg.get("status") != "OK":
+            return redirect_with_msg(krg.get("error", "Karung tidak valid"), "error")
+        total_kg += krg["berat_kg"]
+
+    tx = {
+        "tipe": "TEBUS_PUPUK",
+        "aktor": f"Petani: {petani['nama']}",
+        "nama_petani": petani["nama"],
+        "public_key_petani_hex": client_pub_key,
+        "id_lahan": petani["id_lahan"],
+        "wilayah_kode": petani["wilayah_kode"],
+        "kuota_awal_kg": petani["kuota_awal_kg"],
+        "merkle_proof": tiket["merkle_proof"],
+        "jumlah_kg": total_kg,
+        "kios_id": kios_id,
+        "kode_karung_list": karung_list,
+        "nonce": nonce,
+        "timestamp": client_ts,
+        "oracle_expires_at": tiket["oracle_expires_at"],
+        "oracle_signature": tiket["oracle_signature"],
+        "signature": sig_petani,
+    }
+    node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
+    if node_res.get("status") != "OK":
+        return redirect_with_msg(node_res.get("error", "Transaksi ditolak"), "error")
+    return redirect_with_msg(
+        f"Liveness & Wajah terverifikasi ({tiket['similarity_pct']}% match, jarak vektor: {tiket.get('distance', 0):.3f})! "
+        f"Penebusan {total_kg} kg oleh {petani['nama']} dikirim ke P2P!"
+    )
+
+
+@app.post("/kios/register")
+def kios_register():
+    session = current_session()
+    if not has_permission(session, ("DINAS",)):
+        return redirect_with_msg("Akses ditolak: Hanya Dinas Pertanian yang dapat mendaftarkan kios.", "error")
+    form = get_form_data()
+    dinas_hex = get_dinas_priv_hex()
+    kios_id = form["kios_id"].strip()
+    kios_pub = form["kios_pub_key"].strip()
+    wilayah = form.get("wilayah_kode", "PALU").strip().upper()
+    ts = time.time()
+    dinas_priv = load_private_key_from_hex(dinas_hex)
+    sig = sign_data_ecc(dinas_priv, f"REG_KIOS:{kios_id}:{kios_pub}:{wilayah}:{ts}")
+    del dinas_priv
+
+    tx = {
+        "tipe": "REGISTER_KIOS",
+        "aktor": f"Dinas Pertanian (Registrasi {kios_id})",
+        "validator_pengirim": "VAL_DINAS_PERTANIAN",
+        "kios_id": kios_id,
+        "kios_pub_key": kios_pub,
+        "wilayah_kode": wilayah,
+        "timestamp": ts,
+        "signature": sig,
+    }
+    node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
+    if node_res.get("status") != "OK":
+        return redirect_with_msg(node_res.get("error", "Gagal mendaftarkan kios"), "error")
+    return redirect_with_msg(f"Kios {kios_id} berhasil didaftarkan on-chain!")
+
+
+@app.post("/kios/revoke")
+def kios_revoke():
+    session = current_session()
+    if not has_permission(session, ("DINAS",)):
+        return redirect_with_msg("Akses ditolak: Hanya Dinas Pertanian yang dapat mencabut izin kios.", "error")
+    form = get_form_data()
+    dinas_hex = get_dinas_priv_hex()
+    kios_id = form["kios_id"].strip()
+    ts = time.time()
+    dinas_priv = load_private_key_from_hex(dinas_hex)
+    sig = sign_data_ecc(dinas_priv, f"REVOKE_KIOS:{kios_id}:{ts}")
+    del dinas_priv
+
+    tx = {
+        "tipe": "REVOKE_KIOS",
+        "aktor": f"Dinas Pertanian (Revoke {kios_id})",
+        "validator_pengirim": "VAL_DINAS_PERTANIAN",
+        "kios_id": kios_id,
+        "timestamp": ts,
+        "signature": sig,
+    }
+    node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
+    if node_res.get("status") != "OK":
+        return redirect_with_msg(node_res.get("error", "Gagal mencabut izin kios"), "error")
+    return redirect_with_msg(f"Izin kios {kios_id} berhasil dicabut on-chain!")
+
+
+@app.post("/set_period")
+def set_period():
+    session = current_session()
+    if not has_permission(session, ("DINAS",)):
+        return redirect_with_msg("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
+    form = get_form_data()
+    dinas_hex = get_dinas_priv_hex()
+    new_period = int(form.get("new_period", "2"))
+    periode_label = form.get("periode_label", f"2026-MT{new_period}").strip()
+    new_root = form.get("new_merkle_root", "").strip()
+    if not new_root:
+        new_root, _ = DB.bangun_merkle_tree(simpan_proof_ke_db=True)
+
+    ts = time.time()
+    dinas_priv = load_private_key_from_hex(dinas_hex)
+    sig = sign_data_ecc(dinas_priv, f"PERIOD:{new_period}:{new_root}:{ts}")
+    del dinas_priv
+
+    tx = {
+        "tipe": "SET_NEW_QUOTA_PERIOD",
+        "aktor": f"Dinas Pertanian (Periode {periode_label})",
+        "validator_pengirim": "VAL_DINAS_PERTANIAN",
+        "new_period": new_period,
+        "periode_label": periode_label,
+        "new_merkle_root": new_root,
+        "timestamp": ts,
+        "signature": sig,
+    }
+    node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
+    if node_res.get("status") != "OK":
+        return redirect_with_msg(node_res.get("error", "Gagal mengesahkan periode baru."), "error")
+    return redirect_with_msg(f"Periode baru #{new_period} ({periode_label}) dikirim ke Mempool!")
+
+
+@app.post("/petani/update_kuota")
+def update_kuota_petani():
+    session = current_session()
+    if not has_permission(session, ("DINAS",)):
+        return redirect_with_msg("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
+    form = get_form_data()
+    dinas_hex = get_dinas_priv_hex()
+    nik = form["nik"].strip()
+    kuota_baru = int(form["kuota_baru"])
+
+    ok_prev, prev_info = DB.preview_merkle_setelah_perubahan(nik, by_id=False, new_kuota_kg=kuota_baru)
+    if not ok_prev:
+        return redirect_with_msg(prev_info, "error")
+
+    target = prev_info["target"]
+    kuota_lama = prev_info["kuota_lama_kg"]
+    new_root = prev_info["new_root"]
+
+    ts = time.time()
+    dinas_priv = load_private_key_from_hex(dinas_hex)
+    sig = sign_data_ecc(dinas_priv, f"KUOTA:{target['pub_key']}:{kuota_baru}:{new_root}:{ts}")
+    del dinas_priv
+
+    tx = {
+        "tipe": "UPDATE_KUOTA_PETANI",
+        "aktor": f"Dinas Pertanian (Target: {target['nama']})",
+        "nama_petani": target["nama"],
+        "validator_pengirim": "VAL_DINAS_PERTANIAN",
+        "pub_key": target["pub_key"],
+        "kuota_lama_kg": kuota_lama,
+        "kuota_baru_kg": kuota_baru,
+        "new_merkle_root": new_root,
+        "timestamp": ts,
+        "signature": sig,
+    }
+    node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
+    if node_res.get("status") != "OK":
+        return redirect_with_msg(f"Gagal update kuota di node (DB off-chain tidak diubah): {node_res.get('error')}", "error")
+
+    DB.update_kuota_offchain(nik, kuota_baru)
+    return redirect_with_msg(f"Kuota {target['nama']} diperbarui ({kuota_lama} kg -> {kuota_baru} kg) di Chain & DB!")
+
+
+@app.post("/petani/revoke")
+def revoke_petani():
+    session = current_session()
+    if not has_permission(session, ("DINAS",)):
+        return redirect_with_msg("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
+    form = get_form_data()
+    dinas_hex = get_dinas_priv_hex()
+    by_id = "farmer_id" in form
+    ident = form["farmer_id"].strip() if by_id else form["nik"].strip()
+
+    ok_prev, prev_info = DB.preview_merkle_setelah_perubahan(ident, by_id=by_id, new_status="REVOKED")
+    if not ok_prev:
+        return redirect_with_msg(prev_info, "error")
+
+    p = prev_info["target"]
+    new_root = prev_info["new_root"]
+    ts = time.time()
+    dinas_priv = load_private_key_from_hex(dinas_hex)
+    sig = sign_data_ecc(dinas_priv, f"REVOKE_FARMER:{p['pub_key']}:{ts}")
+    del dinas_priv
+
+    tx = {
+        "tipe": "NONAKTIFKAN_PETANI",
+        "aktor": f"Dinas Pertanian (Revoke: {p['nama']})",
+        "nama_petani": p["nama"],
+        "validator_pengirim": "VAL_DINAS_PERTANIAN",
+        "pub_key": p["pub_key"],
+        "id_lahan": p["id_lahan"],
+        "wilayah_kode": p["wilayah_kode"],
+        "new_merkle_root": new_root,
+        "timestamp": ts,
+        "signature": sig,
+    }
+    node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
+    if node_res.get("status") != "OK":
+        return redirect_with_msg(f"Gagal menonaktifkan petani di node (DB tidak diubah): {node_res.get('error')}", "error")
+
+    DB.nonaktifkan_petani(ident, by_id=by_id)
+    return redirect_with_msg(f"Akun {p['nama']} berhasil dinonaktifkan (REVOKED) di Chain & DB!")
+
+
+@app.post("/validator/vote")
+def validator_vote():
+    session = current_session()
+    if not has_permission(session, ("KEMENTAN", "PT_PUPUK", "DINAS")):
+        return redirect_with_msg("Akses ditolak: Login sebagai Validator Konsorsium terlebih dahulu.", "error")
+    form = get_form_data()
+    pengusul = form["pengusul"].strip()
+    aksi = form["aksi"].strip()
+    target_id = form["target_id"].strip()
+    target_pub = form.get("target_pub", "").strip()
+    priv_hex = VALIDATOR_KEYS.get(pengusul, "")
+    if not priv_hex:
+        return redirect_with_msg(f"Private key {pengusul} tidak tersedia di node ini.", "error")
+
+    ts = time.time()
+    val_priv = load_private_key_from_hex(priv_hex)
+    sig = sign_data_ecc(val_priv, f"VOTE:{pengusul}:{aksi}:{target_id}:{target_pub}:{ts}")
+    del val_priv
+
+    tx = {
+        "tipe": "VOTE_VALIDATOR",
+        "aktor": f"Konsorsium: {pengusul}",
+        "validator_pengusul": pengusul,
+        "aksi": aksi,
+        "target_validator_id": target_id,
+        "target_pub_key": target_pub,
+        "timestamp": ts,
+        "signature": sig,
+    }
+    node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
+    if node_res.get("status") != "OK":
+        return redirect_with_msg(node_res.get("error", "Gagal mengirim suara voting"), "error")
+    return redirect_with_msg(f"Suara {aksi} untuk {target_id} dari {pengusul} tercatat!")
+
+
+@app.post("/karung/distribusi")
+def distribusi_karung():
+    session = current_session()
+    if not has_permission(session, ("PT_PUPUK",)):
+        return redirect_with_msg("Akses ditolak: Login sebagai PT Pupuk Indonesia terlebih dahulu.", "error")
+    form = get_form_data()
+    pupuk_hex = get_pupuk_priv_hex()
+    daftar_kode = expand_kode_karung(form["kode_karung"])
+    berat = int(form.get("berat_kg", "50"))
+    jenis = form.get("jenis", "UREA").strip().upper()
+    kios = form["kios_id"].strip()
+
+    pupuk_priv = load_private_key_from_hex(pupuk_hex)
+    terkirim = 0
+    gagal_msg = ""
+    for kode in daftar_kode:
+        ts = time.time()
+        sig = sign_data_ecc(pupuk_priv, f"KARUNG:{kode}:{berat}:{kios}:{ts}")
+        tx = {
+            "tipe": "DISTRIBUSI_KARUNG",
+            "aktor": "Produsen: PT Pupuk Indonesia",
+            "validator_produsen": "VAL_PT_PUPUK",
+            "kode_karung": kode,
+            "jenis": jenis,
+            "berat_kg": berat,
+            "kios_id": kios,
             "timestamp": ts,
             "signature": sig,
         }
         node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
-        if node_res.get("status") != "OK":
-            return False, node_res.get("error", "Gagal kirim TX UPDATE_MERKLE_ROOT")
-        return True, new_root
-
-    def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/favicon.ico":
-            self.send_response(204)
-            self.end_headers()
-            return
-
-        params = urllib.parse.parse_qs(parsed.query)
-
-        if parsed.path == "/api/farmer-nonce":
-            pub_key = params.get("pub_key", [""])[0].strip()
-            karung_raw = params.get("karung", [""])[0]
-            karung_list = [k.strip() for k in karung_raw.split(",") if k.strip()]
-
-            oc = send_tcp_request(NODE_ADDR, {"action": "CEK_KUOTA", "pub_key": pub_key})
-            total_kg = 0
-            for kode in karung_list:
-                krg = send_tcp_request(NODE_ADDR, {"action": "CEK_KARUNG", "kode_karung": kode})
-                if krg.get("status") != "OK":
-                    return self._send_json({"status": "ERROR", "error": krg.get("error", "Karung tidak valid")}, 400)
-                total_kg += int(krg["berat_kg"])
-            return self._send_json({"status": "OK", "nonce": oc.get("nonce", 0), "total_kg": total_kg})
-
-        msg = params.get("msg", [""])[0]
-        msg_type = params.get("type", ["success"])[0]
-        session = self._current_session()
-        body = render_page(session, msg, msg_type).encode("utf-8")
-        try:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", 0))
-        raw = self.rfile.read(length).decode("utf-8")
-        content_type = self.headers.get("Content-Type", "")
-
-        if "application/json" in content_type:
-            form = json.loads(raw) if raw else {}
+        if node_res.get("status") == "OK":
+            terkirim += 1
         else:
-            form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+            gagal_msg = node_res.get("error", "Gagal distribusi")
+    del pupuk_priv
 
-        session = self._current_session()
+    if terkirim == 0:
+        return redirect_with_msg(f"Gagal distribusi karung: {gagal_msg}", "error")
+    return redirect_with_msg(f"{terkirim}/{len(daftar_kode)} karung tercatat dikirim ke {kios}!")
 
-        try:
-            if self.path == "/login":
-                uname = form.get("username", "").strip()
-                pwd = form.get("password", "").strip()
-                acct = PORTAL_ACCOUNTS.get(uname)
-                if not acct or not hmac.compare_digest(acct["password"], pwd):
-                    return self._redirect("Login gagal: Username atau password instansi salah.", "error")
-                if WEB_ROLE != "ALL" and acct["role"] not in ("ALL", WEB_ROLE):
-                    return self._redirect(f"Akun {uname} tidak memiliki izin akses pada portal {WEB_ROLE}.", "error")
-                cookie = create_session_cookie(uname, acct["role"])
-                return self._redirect(f"Selamat datang, {acct['label']}!", "success", extra_cookie=cookie)
 
-            elif self.path == "/logout":
-                expired_cookie = "erdkk_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
-                return self._redirect("Sesi instansi berhasil ditutup.", "success", extra_cookie=expired_cookie)
+@app.post("/verify-chain")
+def verify_chain():
+    res = send_tcp_request(NODE_ADDR, {"action": "VERIFY_CHAIN"})
+    is_ok = bool(res.get("valid", False))
+    bad_idx = res.get("corrupted_index")
+    pesan = res.get("pesan", "Verifikasi rantai selesai.")
+    if not is_ok and bad_idx is not None:
+        pesan = f"[Terdeteksi pada Indeks Blok #{bad_idx}] {pesan}"
+    return redirect_with_msg(pesan, "success" if is_ok else "error")
 
-            elif self.path in ("/petani/create", "/api/farmers/register"):
-                nama_petani = form["nama"].strip()
-                liveness_ok = form.get("liveness_ok", "1") == "1"
-                ok, res = DB.daftar_petani_baru(
-                    nik=form["nik"].strip(),
-                    no_kk=form["no_kk"].strip(),
-                    nama=nama_petani,
-                    id_lahan=form["id_lahan"].strip(),
-                    wilayah_kode=form.get("wilayah_kode", "PALU").strip(),
-                    face_code=form["face_code"].strip(),
-                    pub_key=form.get("pub_key", "").strip(),
-                    pin=form.get("pin", "").strip(),
-                    challenge_token=form.get("challenge_token", "").strip(),
-                    liveness_ok=liveness_ok,
-                    kuota_awal_kg=int(form.get("kuota", "100")),
-                    status_awal="PENDING",
-                )
-                if not ok:
-                    if self.path == "/api/farmers/register":
-                        return self._send_json({"status": "ERROR", "error": res}, 400)
-                    return self._redirect(res, "error")
 
-                msg_ok = f"Pendaftaran {nama_petani} berhasil disimpan ke Supabase sebagai PENDING (Non-Custodial PubKey)."
-                if self.path == "/api/farmers/register":
-                    return self._send_json({"status": "OK", "message": msg_ok}, 201)
-                return self._redirect(msg_ok)
+@app.post("/tamper-demo")
+def tamper_demo():
+    res = send_tcp_request(NODE_ADDR, {"action": "TAMPER_TEST", "target_index": 1})
+    return redirect_with_msg(res.get("pesan", "Uji tampering selesai."), "error")
 
-            elif self.path == "/petani/approve":
-                if not has_permission(session, ("DINAS",)):
-                    return self._redirect("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
-                farmer_id = form["farmer_id"].strip()
-                sync_now = form.get("sync_now", "1") == "1"
-                _, new_root = DB.setujui_petani(farmer_id)
-
-                if not sync_now:
-                    return self._redirect(
-                        "Petani disetujui (APPROVED) di Supabase. Klik 'Sinkronkan Merkle Root e-RDKK ke Blockchain (Batch)' setelah semua antrean selesai."
-                    )
-
-                synced, info = self._kirim_merkle_root_onchain(new_root, "Dinas Pertanian (Approval Real-Time e-RDKK)")
-                if not synced:
-                    return self._redirect(f"Status di Supabase APPROVED, namun gagal sinkron ke node: {info}", "error")
-                return self._redirect(f"Petani disetujui (APPROVED) & Merkle Root ({new_root[:16]}...) dikirim ke Blockchain!")
-
-            elif self.path == "/petani/approve_batch_all":
-                if not has_permission(session, ("DINAS",)):
-                    return self._redirect("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
-                pending_list = DB.list_semua_petani(status="PENDING")
-                if not pending_list:
-                    return self._redirect("Tidak ada antrean petani berstatus PENDING.", "error")
-                for pf in pending_list:
-                    DB._update_row_by_id(pf["id"], {"status": "APPROVED"})
-                DB.bangun_merkle_tree(simpan_proof_ke_db=True)
-                return self._redirect(
-                    f"{len(pending_list)} petani disetujui sekaligus (APPROVED) di Supabase. Klik 'Sinkronkan Merkle Root e-RDKK ke Blockchain (Batch)' untuk mengunci 1 root on-chain."
-                )
-
-            elif self.path == "/merkle/sync":
-                if not has_permission(session, ("DINAS",)):
-                    return self._redirect("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
-                new_root, _ = DB.bangun_merkle_tree(simpan_proof_ke_db=True)
-                synced, info = self._kirim_merkle_root_onchain(new_root, "Dinas Pertanian (Batch Anchoring Merkle Root)")
-                if not synced:
-                    return self._redirect(info, "error")
-                return self._redirect(f"Batch Merkle Root ({new_root[:20]}...) dikirim ke Mempool dalam 1 transaksi!")
-
-            elif self.path == "/kios/tebus":
-                if not has_permission(session, ("DISTRIBUTOR",)):
-                    return self._redirect("Akses ditolak: Login sebagai Operator Kios terlebih dahulu.", "error")
-
-                nik = form["nik"].strip()
-                face_code = form["face_code"].strip()
-                kios_id = form["kios_id"].strip()
-                karung_list = [k.strip() for k in form["kode_karung"].split(",") if k.strip()]
-                client_pub_key = form.get("pub_key", "").strip()
-                client_ts = float(form.get("tx_timestamp", "0"))
-                sig_petani = form.get("farmer_signature", "").strip()
-                liveness_ok = form.get("liveness_ok", "0") == "1"
-
-                if not client_pub_key or not sig_petani or client_ts <= 0:
-                    return self._redirect("Tanda tangan ECDSA sisi klien tidak lengkap.", "error")
-
-                chain_info = send_tcp_request(NODE_ADDR, {"action": "GET_CHAIN"})
-                onchain_root = chain_info.get("current_state", {}).get("erdkk_merkle_root", "")
-
-                ok, tiket = DB.terbitkan_tiket_oracle_biometrik(
-                    nik=nik,
-                    live_face_code=face_code,
-                    kios_id=kios_id,
-                    kios_priv_hex=KIOS_PRIV_HEX,
-                    onchain_merkle_root=onchain_root,
-                    challenge_token=form.get("challenge_token", "").strip(),
-                    liveness_ok=liveness_ok,
-                    client_timestamp=client_ts,
-                )
-                if not ok:
-                    return self._redirect(tiket, "error")
-
-                petani = tiket["petani"]
-                if petani["pub_key"] != client_pub_key:
-                    return self._redirect("PIN salah: Public Key klien tidak cocok dengan pemilik NIK.", "error")
-
-                info_oc = send_tcp_request(NODE_ADDR, {"action": "CEK_KUOTA", "pub_key": client_pub_key})
-                nonce = info_oc.get("nonce", 0)
-
-                total_kg = 0
-                for kode in karung_list:
-                    krg = send_tcp_request(NODE_ADDR, {"action": "CEK_KARUNG", "kode_karung": kode})
-                    if krg.get("status") != "OK":
-                        return self._redirect(krg.get("error", "Karung tidak valid"), "error")
-                    total_kg += krg["berat_kg"]
-
-                tx = {
-                    "tipe": "TEBUS_PUPUK",
-                    "aktor": f"Petani: {petani['nama']}",
-                    "nama_petani": petani["nama"],
-                    "public_key_petani_hex": client_pub_key,
-                    "id_lahan": petani["id_lahan"],
-                    "wilayah_kode": petani["wilayah_kode"],
-                    "kuota_awal_kg": petani["kuota_awal_kg"],
-                    "merkle_proof": tiket["merkle_proof"],
-                    "jumlah_kg": total_kg,
-                    "kios_id": kios_id,
-                    "kode_karung_list": karung_list,
-                    "nonce": nonce,
-                    "timestamp": client_ts,
-                    "oracle_expires_at": tiket["oracle_expires_at"],
-                    "oracle_signature": tiket["oracle_signature"],
-                    "signature": sig_petani,
-                }
-                node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
-                if node_res.get("status") != "OK":
-                    return self._redirect(node_res.get("error", "Transaksi ditolak"), "error")
-                return self._redirect(
-                    f"Liveness & Wajah terverifikasi ({tiket['similarity_pct']}% match, jarak vektor: {tiket.get('distance', 0):.3f})! "
-                    f"Penebusan {total_kg} kg oleh {petani['nama']} dikirim ke P2P!"
-                )
-
-            elif self.path == "/kios/register":
-                if not has_permission(session, ("DINAS",)):
-                    return self._redirect("Akses ditolak: Hanya Dinas Pertanian yang dapat mendaftarkan kios.", "error")
-                dinas_hex = get_dinas_priv_hex()
-                kios_id = form["kios_id"].strip()
-                kios_pub = form["kios_pub_key"].strip()
-                wilayah = form.get("wilayah_kode", "PALU").strip().upper()
-                ts = time.time()
-                dinas_priv = load_private_key_from_hex(dinas_hex)
-                sig = sign_data_ecc(dinas_priv, f"REG_KIOS:{kios_id}:{kios_pub}:{wilayah}:{ts}")
-                del dinas_priv
-
-                tx = {
-                    "tipe": "REGISTER_KIOS",
-                    "aktor": f"Dinas Pertanian (Registrasi {kios_id})",
-                    "validator_pengirim": "VAL_DINAS_PERTANIAN",
-                    "kios_id": kios_id,
-                    "kios_pub_key": kios_pub,
-                    "wilayah_kode": wilayah,
-                    "timestamp": ts,
-                    "signature": sig,
-                }
-                node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
-                if node_res.get("status") != "OK":
-                    return self._redirect(node_res.get("error", "Gagal mendaftarkan kios"), "error")
-                return self._redirect(f"Kios {kios_id} berhasil didaftarkan on-chain!")
-
-            elif self.path == "/kios/revoke":
-                if not has_permission(session, ("DINAS",)):
-                    return self._redirect("Akses ditolak: Hanya Dinas Pertanian yang dapat mencabut izin kios.", "error")
-                dinas_hex = get_dinas_priv_hex()
-                kios_id = form["kios_id"].strip()
-                ts = time.time()
-                dinas_priv = load_private_key_from_hex(dinas_hex)
-                sig = sign_data_ecc(dinas_priv, f"REVOKE_KIOS:{kios_id}:{ts}")
-                del dinas_priv
-
-                tx = {
-                    "tipe": "REVOKE_KIOS",
-                    "aktor": f"Dinas Pertanian (Revoke {kios_id})",
-                    "validator_pengirim": "VAL_DINAS_PERTANIAN",
-                    "kios_id": kios_id,
-                    "timestamp": ts,
-                    "signature": sig,
-                }
-                node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
-                if node_res.get("status") != "OK":
-                    return self._redirect(node_res.get("error", "Gagal mencabut izin kios"), "error")
-                return self._redirect(f"Izin kios {kios_id} berhasil dicabut on-chain!")
-
-            elif self.path == "/set_period":
-                if not has_permission(session, ("DINAS",)):
-                    return self._redirect("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
-                dinas_hex = get_dinas_priv_hex()
-                new_period = int(form.get("new_period", "2"))
-                periode_label = form.get("periode_label", f"2026-MT{new_period}").strip()
-                new_root = form.get("new_merkle_root", "").strip()
-                if not new_root:
-                    new_root, _ = DB.bangun_merkle_tree(simpan_proof_ke_db=True)
-
-                ts = time.time()
-                dinas_priv = load_private_key_from_hex(dinas_hex)
-                sig = sign_data_ecc(dinas_priv, f"PERIOD:{new_period}:{new_root}:{ts}")
-                del dinas_priv
-
-                tx = {
-                    "tipe": "SET_NEW_QUOTA_PERIOD",
-                    "aktor": f"Dinas Pertanian (Periode {periode_label})",
-                    "validator_pengirim": "VAL_DINAS_PERTANIAN",
-                    "new_period": new_period,
-                    "periode_label": periode_label,
-                    "new_merkle_root": new_root,
-                    "timestamp": ts,
-                    "signature": sig,
-                }
-                node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
-                if node_res.get("status") != "OK":
-                    return self._redirect(node_res.get("error", "Gagal mengesahkan periode baru."), "error")
-                return self._redirect(f"Periode baru #{new_period} ({periode_label}) dikirim ke Mempool!")
-
-            elif self.path == "/petani/update_kuota":
-                if not has_permission(session, ("DINAS",)):
-                    return self._redirect("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
-                dinas_hex = get_dinas_priv_hex()
-                nik = form["nik"].strip()
-                kuota_baru = int(form["kuota_baru"])
-                ok, updated = DB.update_kuota_offchain(nik, kuota_baru)
-                if not ok:
-                    return self._redirect(updated, "error")
-
-                new_root, _ = DB.bangun_merkle_tree(simpan_proof_ke_db=True)
-                ts = time.time()
-                dinas_priv = load_private_key_from_hex(dinas_hex)
-                sig = sign_data_ecc(dinas_priv, f"KUOTA:{updated['pub_key']}:{kuota_baru}:{new_root}:{ts}")
-                del dinas_priv
-
-                tx = {
-                    "tipe": "UPDATE_KUOTA_PETANI",
-                    "aktor": f"Dinas Pertanian (Target: {updated['nama']})",
-                    "nama_petani": updated["nama"],
-                    "validator_pengirim": "VAL_DINAS_PERTANIAN",
-                    "pub_key": updated["pub_key"],
-                    "kuota_baru_kg": kuota_baru,
-                    "new_merkle_root": new_root,
-                    "timestamp": ts,
-                    "signature": sig,
-                }
-                node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
-                if node_res.get("status") != "OK":
-                    return self._redirect(node_res.get("error", "Gagal update kuota"), "error")
-                return self._redirect(f"Kuota {updated['nama']} diperbarui menjadi {kuota_baru} kg!")
-
-            elif self.path == "/petani/revoke":
-                if not has_permission(session, ("DINAS",)):
-                    return self._redirect("Akses ditolak: Login sebagai Dinas Pertanian terlebih dahulu.", "error")
-                dinas_hex = get_dinas_priv_hex()
-                if "farmer_id" in form:
-                    ok, p = DB.nonaktifkan_petani(form["farmer_id"].strip(), by_id=True)
-                else:
-                    ok, p = DB.nonaktifkan_petani(form["nik"].strip(), by_id=False)
-                if not ok:
-                    return self._redirect(p, "error")
-
-                new_root, _ = DB.bangun_merkle_tree(simpan_proof_ke_db=True)
-                ts = time.time()
-                dinas_priv = load_private_key_from_hex(dinas_hex)
-                sig = sign_data_ecc(dinas_priv, f"REVOKE_FARMER:{p['pub_key']}:{ts}")
-                del dinas_priv
-
-                tx = {
-                    "tipe": "NONAKTIFKAN_PETANI",
-                    "aktor": f"Dinas Pertanian (Revoke: {p['nama']})",
-                    "nama_petani": p["nama"],
-                    "validator_pengirim": "VAL_DINAS_PERTANIAN",
-                    "pub_key": p["pub_key"],
-                    "id_lahan": p["id_lahan"],
-                    "wilayah_kode": p["wilayah_kode"],
-                    "new_merkle_root": new_root,
-                    "timestamp": ts,
-                    "signature": sig,
-                }
-                node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
-                if node_res.get("status") != "OK":
-                    return self._redirect(node_res.get("error", "Gagal menonaktifkan petani"), "error")
-                return self._redirect(f"Akun {p['nama']} berhasil dinonaktifkan (REVOKED)!")
-
-            elif self.path == "/validator/vote":
-                if not has_permission(session, ("KEMENTAN", "PT_PUPUK", "DINAS")):
-                    return self._redirect("Akses ditolak: Login sebagai Validator Konsorsium terlebih dahulu.", "error")
-                pengusul = form["pengusul"].strip()
-                aksi = form["aksi"].strip()
-                target_id = form["target_id"].strip()
-                target_pub = form.get("target_pub", "").strip()
-                priv_hex = VALIDATOR_KEYS.get(pengusul, "")
-                if not priv_hex:
-                    return self._redirect(f"Private key {pengusul} tidak tersedia di node ini.", "error")
-
-                ts = time.time()
-                val_priv = load_private_key_from_hex(priv_hex)
-                sig = sign_data_ecc(val_priv, f"VOTE:{pengusul}:{aksi}:{target_id}:{target_pub}:{ts}")
-                del val_priv
-
-                tx = {
-                    "tipe": "VOTE_VALIDATOR",
-                    "aktor": f"Konsorsium: {pengusul}",
-                    "validator_pengusul": pengusul,
-                    "aksi": aksi,
-                    "target_validator_id": target_id,
-                    "target_pub_key": target_pub,
-                    "timestamp": ts,
-                    "signature": sig,
-                }
-                node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
-                if node_res.get("status") != "OK":
-                    return self._redirect(node_res.get("error", "Gagal mengirim suara voting"), "error")
-                return self._redirect(f"Suara {aksi} untuk {target_id} dari {pengusul} tercatat!")
-
-            elif self.path == "/karung/distribusi":
-                if not has_permission(session, ("PT_PUPUK",)):
-                    return self._redirect("Akses ditolak: Login sebagai PT Pupuk Indonesia terlebih dahulu.", "error")
-                pupuk_hex = get_pupuk_priv_hex()
-                daftar_kode = expand_kode_karung(form["kode_karung"])
-                berat = int(form.get("berat_kg", "50"))
-                jenis = form.get("jenis", "UREA").strip().upper()
-                kios = form["kios_id"].strip()
-
-                pupuk_priv = load_private_key_from_hex(pupuk_hex)
-                terkirim = 0
-                gagal_msg = ""
-                for kode in daftar_kode:
-                    ts = time.time()
-                    sig = sign_data_ecc(pupuk_priv, f"KARUNG:{kode}:{berat}:{kios}:{ts}")
-                    tx = {
-                        "tipe": "DISTRIBUSI_KARUNG",
-                        "aktor": "Produsen: PT Pupuk Indonesia",
-                        "validator_produsen": "VAL_PT_PUPUK",
-                        "kode_karung": kode,
-                        "jenis": jenis,
-                        "berat_kg": berat,
-                        "kios_id": kios,
-                        "timestamp": ts,
-                        "signature": sig,
-                    }
-                    node_res = send_tcp_request(NODE_ADDR, {"action": "NEW_TX", "payload": tx})
-                    if node_res.get("status") == "OK":
-                        terkirim += 1
-                    else:
-                        gagal_msg = node_res.get("error", "Gagal distribusi")
-                del pupuk_priv
-
-                if terkirim == 0:
-                    return self._redirect(f"Gagal distribusi karung: {gagal_msg}", "error")
-                return self._redirect(f"{terkirim}/{len(daftar_kode)} karung tercatat dikirim ke {kios}!")
-
-            elif self.path == "/chain/verify":
-                res = send_tcp_request(
-                    NODE_ADDR,
-                    {"action": "VERIFY_CHAIN"},
-                )
-
-                if res.get("status") != "OK":
-                    return self._redirect(
-                        res.get("error", "Gagal memverifikasi chain."),
-                        "error",
-                    )
-
-                if res.get("valid"):
-                    return self._redirect(
-                        res.get("message", "Seluruh chain valid."),
-                        "success",
-                    )
-
-                index = res.get("index")
-                message = res.get("message", "Chain tidak valid.")
-
-                if index is None:
-                    return self._redirect(message, "error")
-
-                return self._redirect(
-                    f"Chain tidak valid pada blok #{index}: {message}",
-                    "error",
-                )
-
-            elif self.path == "/tamper-demo":
-                res = send_tcp_request(NODE_ADDR, {"action": "TAMPER_TEST"})
-                return self._redirect(res.get("pesan", "Uji tampering selesai."), "error")
-
-            return self._redirect(f"Endpoint POST tidak dikenal: {self.path}", "error")
-        except Exception as e:
-            return self._redirect(f"Terjadi kesalahan: {e}", "error")
-
+@app.post("/replay-chain")
+def replay_chain():
+    res = send_tcp_request(NODE_ADDR, {"action": "REPLAY_STATE"})
+    if res.get("status") != "OK":
+        return redirect_with_msg(res.get("pesan", "Replay rantai gagal."), "error")
+    rebuilt_state = res.get("current_state", {})
+    jumlah_petani = DB.rebuild_dari_onchain_state(rebuilt_state)
+    return redirect_with_msg(
+        f"{res.get('pesan')} Database petani off-chain ({jumlah_petani} data petani) ikut dipulihkan sepenuhnya!"
+    )
 
 if __name__ == "__main__":
     port = int(os.environ.get("WEB_PORT", "8000"))
-    print(f"Web CRUD & Blockchain Explorer aktif di http://0.0.0.0:{port} (Node: {NODE_ADDR} | Role: {WEB_ROLE})")
-    ThreadingHTTPServer(("0.0.0.0", port), WebCRUDHandler).serve_forever()
+    print(f"Flask Web Portal & Blockchain Explorer aktif di http://0.0.0.0:{port} (Node: {NODE_ADDR} | Role: {WEB_ROLE})")
+    app.run(host="0.0.0.0", port=port, threaded=True)

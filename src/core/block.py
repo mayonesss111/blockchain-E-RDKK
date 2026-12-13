@@ -6,7 +6,7 @@ import time
 from core.state import compute_state_root
 
 
-def compute_merkle_root(transactions):
+def compute_merkle_root(transactions: list[dict]) -> str:
     if not transactions:
         return hashlib.sha256(b"").hexdigest()
 
@@ -40,7 +40,7 @@ class Block:
 
         self.signature_validator = None
 
-    def to_dict_partial(self):
+    def to_dict_partial(self) -> dict:
         return {
             "index": self.index,
             "timestamp": self.timestamp,
@@ -48,24 +48,28 @@ class Block:
             "merkle_root": self.merkle_root,
             "validator_id": self.validator_id,
             "previous_hash": self.previous_hash,
-            "state_root": self.state_root
+            "state_root": self.state_root,
         }
 
-    def get_block_header(self):
-        return json.dumps({
-            "index": self.index,
-            "timestamp": self.timestamp,
-            "merkle_root": self.merkle_root,
-            "validator_id": self.validator_id,
-            "previous_hash": self.previous_hash,
-            "state_root": self.state_root
-        }, sort_keys=True)
+    def get_block_header(self) -> str:
+        return json.dumps(
+            {
+                "index": self.index,
+                "timestamp": self.timestamp,
+                "merkle_root": self.merkle_root,
+                "validator_id": self.validator_id,
+                "previous_hash": self.previous_hash,
+                "state_root": self.state_root,
+            },
+            sort_keys=True,
+        )
 
-    def compute_hash(self):
+    def compute_hash(self) -> str:
         payload = self.get_block_header().encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
-    def to_dict(self):
+    def to_dict(self) -> dict:
         d = self.to_dict_partial()
+        d["hash"] = self.compute_hash()
         d["signature_validator"] = self.signature_validator
         return d

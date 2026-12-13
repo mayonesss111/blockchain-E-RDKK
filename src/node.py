@@ -7,9 +7,18 @@ import sqlite3
 import threading
 import time
 
-from core.crypto_utils import get_compressed_pubkey_hex, load_private_key_from_hex, sign_data_ecc, verify_signature_ecc
+from core.block import Block, compute_merkle_root
+from core.consensus import DEFAULT_SLOT_DURATION, get_expected_validator, is_chain_valid, is_chain_valid_detailed
+from core.crypto_utils import (
+    get_compressed_pubkey_hex,
+    get_public_key_from_hex,
+    load_private_key_from_hex,
+    sign_data_ecc,
+    verify_signature_ecc,
+)
 from core.network import MAX_PAYLOAD_BYTES, MAX_PEERS, PeerRateLimiter, send_tcp_request
 from core.smart_contract import SmartContractERDK
+from core.state import compute_state_root, get_state_at_chain
 
 NODE_IDENTITY = os.environ.get("NODE_IDENTITY", "NODE_VM1").strip()
 NODE_HOST = os.environ.get("NODE_HOST", "0.0.0.0").strip()
@@ -18,7 +27,8 @@ VALIDATOR_PRIV_HEX = (os.environ.get("MY_PRIV_KEY") or os.environ.get("VALIDATOR
 BOOTNODE_ENV = os.environ.get("BOOTNODE", "").strip()
 PEERS_ENV = os.environ.get("PEERS", "").strip()
 DATA_DIR = os.environ.get("DATA_DIR", "data").strip()
-SEAL_INTERVAL_SEC = float(os.environ.get("SEAL_INTERVAL_SEC", "3.0"))
+SEAL_INTERVAL_SEC = float(os.environ.get("SEAL_INTERVAL_SEC", "2.0"))
+SLOT_DURATION_SEC = int(os.environ.get("SLOT_DURATION_SEC", str(DEFAULT_SLOT_DURATION)))
 
 
 def detect_public_addr() -> str:
@@ -44,23 +54,10 @@ def detect_public_addr() -> str:
 
 PUBLIC_ADDR = detect_public_addr()
 
-# Kunci publik Genesis yang berpasangan dengan MY_PRIV_KEY tiap instansi
-GENESIS_KEMENTAN_PUB = os.environ.get(
-    "GENESIS_KEMENTAN_PUBKEY",
-    "027254315e398fe26fa5d055509897e2b86ca8ae07ef8ef56abb1c9f2fbed529ef",
-).strip()
-GENESIS_PUPUK_PUB = os.environ.get(
-    "GENESIS_PUPUK_PUBKEY",
-    "0363c2562f704d4cbd0ec8e082c8ec0d72d527e9cb32ef41e296863ae3b7d2074a",
-).strip()
-GENESIS_DINAS_PUB = os.environ.get(
-    "GENESIS_DINAS_PUBKEY",
-    "02a65ac105ac2a44e7a537c64872df441cf3cb755fe52ef0d896f54cc23db94823",
-).strip()
-GENESIS_ORACLE_PUB = os.environ.get(
-    "GENESIS_ORACLE_PUBKEY",
-    "02d1e45efca41a66ff014ce50744a4d3db9893392a6d6a4d7535b5de52a4bc5aa5",
-).strip()
+GENESIS_KEMENTAN_PUB = os.environ.get("GENESIS_KEMENTAN_PUBKEY", "").strip()
+GENESIS_PUPUK_PUB = os.environ.get("GENESIS_PUPUK_PUBKEY", "").strip()
+GENESIS_DINAS_PUB = os.environ.get("GENESIS_DINAS_PUBKEY", "").strip()
+GENESIS_ORACLE_PUB = os.environ.get("GENESIS_ORACLE_PUBKEY", "").strip()
 
 
 def is_usable_peer_addr(addr: str) -> bool:
@@ -77,35 +74,17 @@ def is_usable_peer_addr(addr: str) -> bool:
         return False
 
 
-def hitung_merkle_tx(tx_list: list[dict]) -> str:
-    if not tx_list:
-        return hashlib.sha256(b"EMPTY_TX").hexdigest()
-    hashes_lvl = [hashlib.sha256(json.dumps(t, sort_keys=True).encode("utf-8")).hexdigest() for t in tx_list]
-    while len(hashes_lvl) > 1:
-        if len(hashes_lvl) % 2 == 1:
-            hashes_lvl.append(hashes_lvl[-1])
-        hashes_lvl = [
-            hashlib.sha256((hashes_lvl[i] + hashes_lvl[i + 1]).encode("utf-8")).hexdigest()
-            for i in range(0, len(hashes_lvl), 2)
-        ]
-    return hashes_lvl[0]
-
-
-def hitung_state_root(state: dict) -> str:
-    return hashlib.sha256(json.dumps(state, sort_keys=True).encode("utf-8")).hexdigest()
-
-
-def hitung_hash_blok(block: dict) -> str:
-    header = {
-        "index": block["index"],
-        "timestamp": block["timestamp"],
-        "previous_hash": block["previous_hash"],
-        "merkle_root": block["merkle_root"],
-        "state_root": block["state_root"],
-        "validator_id": block["validator_id"],
-        "transactions_data": block["transactions_data"],
-    }
-    return hashlib.sha256(json.dumps(header, sort_keys=True).encode("utf-8")).hexdigest()
+def _block_hash_from_dict(block: dict) -> str:
+    b = Block(
+        block["index"],
+        block["transactions_data"],
+        block["validator_id"],
+        block["previous_hash"],
+        timestamp=block["timestamp"],
+    )
+    b.merkle_root = block["merkle_root"]
+    b.state_root = block["state_root"]
+    return b.compute_hash()
 
 
 class SQLiteWALLedgerStorage:
@@ -196,60 +175,58 @@ class PoABlockchainNode:
             self.storage.append_block_and_state(genesis_block, genesis_state)
         else:
             self.chain = chain
-            self.current_state = state if state is not None else self._rebuild_state_from_chain(chain)
+            self.current_state = state if state is not None else get_state_at_chain(chain)
 
         for b in self.chain:
-            if b.get("hash"):
-                self.seen_block_hashes.add(b["hash"])
+            b_hash = b.get("hash") or _block_hash_from_dict(b)
+            self.seen_block_hashes.add(b_hash)
 
     def _buat_genesis(self) -> tuple[dict, dict]:
+        if not all([GENESIS_KEMENTAN_PUB, GENESIS_PUPUK_PUB, GENESIS_DINAS_PUB, GENESIS_ORACLE_PUB]):
+            raise RuntimeError(
+                "GENESIS_*_PUBKEY belum lengkap di .env. Jalankan 'python src/keygen.py --env > .env' terlebih dahulu."
+            )
+
+        contract_meta = SmartContractERDK.deploy_contract(deployer_id="GENESIS", genesis_ts=0)
         genesis_state = {
+            "contract_info": contract_meta,
             "current_period": 1,
             "periode_label": "2026-MT1",
             "erdkk_merkle_root": "0" * 64,
             "total_kuota_terdaftar_kg": 10000,
             "validators": {
-                "VAL_KEMENTAN": {"pub_key": GENESIS_KEMENTAN_PUB, "status": "ACTIVE"},
-                "VAL_PT_PUPUK": {"pub_key": GENESIS_PUPUK_PUB, "status": "ACTIVE"},
-                "VAL_DINAS_PERTANIAN": {"pub_key": GENESIS_DINAS_PUB, "status": "ACTIVE"},
+                "VAL_KEMENTAN": {"pub_key": GENESIS_KEMENTAN_PUB, "status": "ACTIVE", "block_index": 0},
+                "VAL_PT_PUPUK": {"pub_key": GENESIS_PUPUK_PUB, "status": "ACTIVE", "block_index": 0},
+                "VAL_DINAS_PERTANIAN": {"pub_key": GENESIS_DINAS_PUB, "status": "ACTIVE", "block_index": 0},
             },
             "kios_terdaftar": {
                 "KIOS_PALU_01": {
                     "pub_key": GENESIS_ORACLE_PUB,
                     "wilayah_kode": "PALU",
                     "status": "ACTIVE",
+                    "block_index": 0,
                 }
             },
             "proposal_validator": {},
+            "petani_registry": {},
             "petani": {},
+            "riwayat_kuota": [],
             "karung_pupuk": {
-                "KRG-2026-001": {"jenis": "UREA", "berat_kg": 50, "kios_id": "KIOS_PALU_01", "status": "STOK_KIOS", "pemilik_pub_key": None},
-                "KRG-2026-002": {"jenis": "UREA", "berat_kg": 50, "kios_id": "KIOS_PALU_01", "status": "STOK_KIOS", "pemilik_pub_key": None},
-                "KRG-2026-003": {"jenis": "NPK", "berat_kg": 50, "kios_id": "KIOS_PALU_01", "status": "DIPRODUKSI_PABRIK", "pemilik_pub_key": None},
+                "KRG-2026-001": {"jenis": "UREA", "berat_kg": 50, "kios_id": "KIOS_PALU_01", "status": "STOK_KIOS", "pemilik_pub_key": None, "block_index": 0},
+                "KRG-2026-002": {"jenis": "UREA", "berat_kg": 50, "kios_id": "KIOS_PALU_01", "status": "STOK_KIOS", "pemilik_pub_key": None, "block_index": 0},
+                "KRG-2026-003": {"jenis": "NPK", "berat_kg": 50, "kios_id": "KIOS_PALU_01", "status": "DIPRODUKSI_PABRIK", "pemilik_pub_key": None, "block_index": 0},
             },
         }
-        txs = [{"tipe": "GENESIS_INIT", "konsorsium": "e-RDKK Nasional"}]
-        blk = {
-            "index": 0,
-            "timestamp": 0,
-            "previous_hash": "0" * 64,
-            "merkle_root": hitung_merkle_tx(txs),
-            "state_root": hitung_state_root(genesis_state),
-            "validator_id": "GENESIS",
-            "transactions_data": txs,
-            "signature": "GENESIS_SIG",
-        }
-        blk["hash"] = hitung_hash_blok(blk)
-        return blk, genesis_state
-
-    def _rebuild_state_from_chain(self, chain: list[dict]) -> dict:
-        _, state = self._buat_genesis()
-        for blk in chain[1:]:
-            for tx in blk.get("transactions_data", []):
-                ok, _, next_state = SmartContractERDK.validasi_dan_eksekusi(tx, state)
-                if ok:
-                    state = next_state
-        return state
+        gen_block = Block(
+            index=0,
+            transactions_data=[genesis_state],
+            validator_id="GENESIS",
+            previous_hash="0" * 64,
+            chain_context=[],
+            timestamp=0,
+        )
+        gen_block.signature_validator = "GENESIS_SIG"
+        return gen_block.to_dict(), genesis_state
 
     def verifikasi_rantai(self) -> tuple[bool, int | None, str]:
         """Memeriksa integritas salinan chain tanpa mengubah ledger node."""
@@ -338,8 +315,8 @@ class PoABlockchainNode:
     def get_active_validator_id(self) -> str | None:
         if not self.pub_key_hex:
             return None
-        for vid, vinfo in self.current_state.get("validators", {}).items():
-            if vinfo.get("status") == "ACTIVE" and vinfo.get("pub_key") == self.pub_key_hex:
+        for vid, pub in SmartContractERDK.get_active_validators(self.current_state).items():
+            if pub == self.pub_key_hex:
                 return vid
         return None
 
@@ -364,12 +341,17 @@ class PoABlockchainNode:
                 return True, "Transaksi sudah ada di mempool."
 
             temp_state = self.current_state
+            pending_idx = len(self.chain)
             for pending in self.mempool:
-                ok_p, _, st_p = SmartContractERDK.validasi_dan_eksekusi(pending, temp_state)
+                ok_p, _, st_p = SmartContractERDK.validasi_dan_eksekusi(
+                    pending, temp_state, block_index=pending_idx
+                )
                 if ok_p:
                     temp_state = st_p
 
-            ok, err, _ = SmartContractERDK.validasi_dan_eksekusi(tx, temp_state)
+            ok, err, _ = SmartContractERDK.validasi_dan_eksekusi(
+                tx, temp_state, block_index=pending_idx
+            )
             if not ok:
                 return False, err
 
@@ -386,22 +368,32 @@ class PoABlockchainNode:
             if not val_id or not self.priv_key or not self.mempool:
                 return
 
-            active_ids = sorted(
-                [k for k, v in self.current_state.get("validators", {}).items() if v.get("status") == "ACTIVE"]
-            )
-            if not active_ids:
+            active_vals = SmartContractERDK.get_active_validators(self.current_state)
+            if not active_vals:
+                return
+
+            prev_block = self.chain[-1]
+            if len(active_vals) > 1 and prev_block.get("validator_id") == val_id:
                 return
 
             next_idx = len(self.chain)
-            designated_val = active_ids[next_idx % len(active_ids)]
-            oldest_ts = float(self.mempool[0].get("timestamp", time.time()))
-            if designated_val != val_id and (time.time() - oldest_ts) < (SEAL_INTERVAL_SEC * 2.5):
+            now_ts = time.time()
+            expected_val = get_expected_validator(
+                self.chain,
+                next_idx,
+                prev_block["timestamp"],
+                SLOT_DURATION_SEC,
+                current_ts=now_ts,
+            )
+            if expected_val != val_id:
                 return
 
             valid_txs = []
             working_state = self.current_state
             for tx in self.mempool:
-                ok, _, next_st = SmartContractERDK.validasi_dan_eksekusi(tx, working_state)
+                ok, _, next_st = SmartContractERDK.validasi_dan_eksekusi(
+                    tx, working_state, reference_ts=now_ts, block_index=next_idx
+                )
                 if ok:
                     valid_txs.append(tx)
                     working_state = next_st
@@ -410,37 +402,44 @@ class PoABlockchainNode:
             if not valid_txs:
                 return
 
-            prev_block = self.chain[-1]
-            new_block = {
-                "index": next_idx,
-                "timestamp": time.time(),
-                "previous_hash": prev_block["hash"],
-                "merkle_root": hitung_merkle_tx(valid_txs),
-                "state_root": hitung_state_root(working_state),
-                "validator_id": val_id,
-                "transactions_data": valid_txs,
-            }
-            new_block["hash"] = hitung_hash_blok(new_block)
-            new_block["signature"] = sign_data_ecc(self.priv_key, new_block["hash"])
+            prev_hash = _block_hash_from_dict(prev_block)
+            new_block_obj = Block(
+                index=next_idx,
+                transactions_data=valid_txs,
+                validator_id=val_id,
+                previous_hash=prev_hash,
+                chain_context=self.chain,
+                timestamp=now_ts,
+            )
+            block_hash = new_block_obj.compute_hash()
+            new_block_obj.signature_validator = sign_data_ecc(self.priv_key, block_hash)
+            new_block = new_block_obj.to_dict()
 
             self.chain.append(new_block)
             self.current_state = working_state
-            self.seen_block_hashes.add(new_block["hash"])
+            self.seen_block_hashes.add(block_hash)
             self.storage.append_block_and_state(new_block, working_state)
-            print(f"[{NODE_IDENTITY}] Blok #{new_block['index']} disegel oleh {val_id} ({len(valid_txs)} TX)")
+            print(
+                f"[{NODE_IDENTITY}] Konsensus PoA -> Blok #{new_block['index']} disegel oleh {val_id} "
+                f"({len(valid_txs)} TX | Sig: {new_block['signature_validator'][:16]}...)"
+            )
 
         self._broadcast_async({"action": "NEW_BLOCK", "block": new_block})
 
     def terima_blok_peer(self, block: dict) -> tuple[bool, str]:
         should_relay = False
         with self.lock:
-            block_hash = block.get("hash", "")
-            if block_hash and block_hash in self.seen_block_hashes:
+            calc_hash = _block_hash_from_dict(block)
+            claimed_hash = block.get("hash") or calc_hash
+            if claimed_hash != calc_hash:
+                return False, "Hash blok tidak sesuai dengan header blok."
+            if calc_hash in self.seen_block_hashes:
                 return True, "Blok sudah diproses."
 
             expected_idx = len(self.chain)
             if block.get("index") < expected_idx:
-                if block.get("hash") != self.chain[block["index"]]["hash"]:
+                local_hash = _block_hash_from_dict(self.chain[block["index"]])
+                if calc_hash != local_hash:
                     threading.Thread(target=self.sinkronisasi_dari_peers, daemon=True).start()
                 return True, "Blok sudah ada."
             if block.get("index") > expected_idx:
@@ -448,37 +447,60 @@ class PoABlockchainNode:
                 return False, "Ketinggalan blok, memicu sinkronisasi rantai."
 
             prev_block = self.chain[-1]
-            if block.get("previous_hash") != prev_block["hash"]:
+            if block.get("previous_hash") != _block_hash_from_dict(prev_block):
                 threading.Thread(target=self.sinkronisasi_dari_peers, daemon=True).start()
                 return False, "Previous hash tidak cocok, menyelaraskan rantai."
-            if hitung_hash_blok(block) != block_hash:
-                return False, "Hash blok tidak valid."
 
+            if block.get("merkle_root") != compute_merkle_root(block.get("transactions_data", [])):
+                return False, "Merkle root transaksi blok tidak valid."
+
+            active_vals = SmartContractERDK.get_active_validators(self.current_state)
             val_id = block.get("validator_id", "")
-            val_info = self.current_state.get("validators", {}).get(val_id)
-            if not val_info or val_info.get("status") != "ACTIVE":
-                return False, f"Validator {val_id} tidak aktif."
-            if not verify_signature_ecc(val_info["pub_key"], block_hash, block.get("signature", "")):
-                return False, "Tanda tangan blok validator tidak valid."
+            if val_id not in active_vals:
+                return False, f"Validator PoA '{val_id}' tidak aktif atau tidak berwenang."
+
+            if len(active_vals) > 1 and prev_block.get("validator_id") == val_id:
+                return False, f"Validator PoA '{val_id}' tidak diizinkan menyegel blok berturut-turut."
+
+            expected_val = get_expected_validator(
+                self.chain,
+                expected_idx,
+                prev_block["timestamp"],
+                SLOT_DURATION_SEC,
+                current_ts=block["timestamp"],
+            )
+            if val_id != expected_val:
+                return False, f"Bukan giliran validator '{val_id}' (ekspektasi: {expected_val})."
+
+            sig_val = block.get("signature_validator") or block.get("signature") or ""
+            val_pub = get_public_key_from_hex(active_vals[val_id])
+            if not verify_signature_ecc(val_pub, calc_hash, sig_val):
+                return False, "Tanda tangan ECDSA validator PoA tidak valid."
 
             working_state = self.current_state
             for tx in block.get("transactions_data", []):
-                ok, err, next_st = SmartContractERDK.validasi_dan_eksekusi(tx, working_state)
+                ok, err, next_st = SmartContractERDK.validasi_dan_eksekusi(
+                    tx, working_state, reference_ts=block["timestamp"], block_index=expected_idx
+                )
                 if not ok:
                     return False, f"Transaksi dalam blok tidak valid: {err}"
                 working_state = next_st
 
-            if hitung_state_root(working_state) != block.get("state_root"):
+            stored_block = dict(block)
+            stored_block["hash"] = calc_hash
+            stored_block["signature_validator"] = sig_val
+
+            if compute_state_root(self.chain + [stored_block]) != block.get("state_root"):
                 return False, "State root blok tidak konsisten."
 
-            self.chain.append(block)
+            self.chain.append(stored_block)
             self.current_state = working_state
-            self.seen_block_hashes.add(block_hash)
-            self.storage.append_block_and_state(block, working_state)
+            self.seen_block_hashes.add(calc_hash)
+            self.storage.append_block_and_state(stored_block, working_state)
 
             block_tx_hashes = {
                 hashlib.sha256(json.dumps(t, sort_keys=True).encode("utf-8")).hexdigest()
-                for t in block.get("transactions_data", [])
+                for t in stored_block.get("transactions_data", [])
             }
             self.mempool = [
                 t
@@ -486,10 +508,10 @@ class PoABlockchainNode:
                 if hashlib.sha256(json.dumps(t, sort_keys=True).encode("utf-8")).hexdigest() not in block_tx_hashes
             ]
             should_relay = True
-            print(f"[{NODE_IDENTITY}] Blok #{block['index']} diterima dari jaringan (Validator: {val_id})")
+            print(f"[{NODE_IDENTITY}] Blok #{stored_block['index']} diterima dari jaringan (Validator PoA: {val_id})")
 
         if should_relay:
-            self._broadcast_async({"action": "NEW_BLOCK", "block": block})
+            self._broadcast_async({"action": "NEW_BLOCK", "block": stored_block})
         return True, "Blok diterima."
 
     def sinkronisasi_dari_peers(self):
@@ -510,70 +532,73 @@ class PoABlockchainNode:
 
             with self.lock:
                 local_len = len(self.chain)
-                local_tip_hash = self.chain[-1]["hash"]
+                local_tip_hash = _block_hash_from_dict(self.chain[-1])
+                local_genesis_hash = _block_hash_from_dict(self.chain[0])
 
             remote_len = len(remote_chain)
-            remote_tip_hash = remote_chain[-1].get("hash", "")
+            remote_tip_hash = _block_hash_from_dict(remote_chain[-1])
             is_longer = remote_len > local_len
             is_canonical_tie = (remote_len == local_len) and (remote_tip_hash < local_tip_hash)
             if not (is_longer or is_canonical_tie):
                 continue
 
-            _, state = self._buat_genesis()
-            if remote_chain[0].get("hash") != self.chain[0]["hash"]:
+            if _block_hash_from_dict(remote_chain[0]) != local_genesis_hash:
                 continue
 
-            valid = True
-            for i in range(1, remote_len):
-                blk = remote_chain[i]
-                if blk.get("previous_hash") != remote_chain[i - 1]["hash"] or hitung_hash_blok(blk) != blk.get("hash"):
-                    valid = False
-                    break
-                val_id = blk.get("validator_id", "")
-                val_info = state.get("validators", {}).get(val_id)
-                if not val_info or val_info.get("status") != "ACTIVE":
-                    valid = False
-                    break
-                if not verify_signature_ecc(val_info["pub_key"], blk["hash"], blk.get("signature", "")):
-                    valid = False
-                    break
-                for tx in blk.get("transactions_data", []):
-                    ok, _, next_st = SmartContractERDK.validasi_dan_eksekusi(tx, state)
-                    if not ok:
-                        valid = False
-                        break
-                    state = next_st
-                if not valid or hitung_state_root(state) != blk.get("state_root"):
-                    valid = False
-                    break
-
-            if valid:
+            if is_chain_valid(remote_chain, slot_duration=SLOT_DURATION_SEC):
+                rebuilt_state = get_state_at_chain(remote_chain)
                 with self.lock:
                     cur_len = len(self.chain)
-                    cur_tip = self.chain[-1]["hash"]
+                    cur_tip = _block_hash_from_dict(self.chain[-1])
                     if remote_len > cur_len or (remote_len == cur_len and remote_tip_hash < cur_tip):
                         self.chain = remote_chain
-                        self.current_state = state
+                        self.current_state = rebuilt_state
                         for b in remote_chain:
-                            if b.get("hash"):
-                                self.seen_block_hashes.add(b["hash"])
-                        self.storage.replace_full_chain(remote_chain, state)
+                            self.seen_block_hashes.add(_block_hash_from_dict(b))
+                        self.storage.replace_full_chain(remote_chain, rebuilt_state)
                         print(f"[{NODE_IDENTITY}] Sinkronisasi rantai berhasil dari {peer} (Total blok: {len(self.chain)})")
 
-    def jalankan_uji_tampering(self) -> str:
+    def verifikasi_rantai_lokal(self) -> tuple[bool, str, int | None]:
+        with self.lock:
+            return is_chain_valid_detailed(self.chain, slot_duration=SLOT_DURATION_SEC)
+
+    def jalankan_uji_tampering(self, target_index: int = 1) -> tuple[bool, str]:
+        """Menyuntikkan manipulasi pada blok aktif di memori node untuk menguji deteksi verifier."""
         with self.lock:
             if len(self.chain) < 2:
-                return "Uji Tampering: Minimal diperlukan 2 blok (Genesis + 1 blok transaksi) untuk menguji manipulasi."
-            tampered = json.loads(json.dumps(self.chain[1]))
-            if tampered["transactions_data"]:
-                tampered["transactions_data"][0]["jumlah_kg"] = 999999
-            recalc = hitung_hash_blok(tampered)
-            if recalc != self.chain[1]["hash"]:
-                return (
-                    f"TAMPERING TERDETEKSI & DIBLOKIR! Perubahan nominal pada Blok #1 mengubah hash "
-                    f"dari {self.chain[1]['hash'][:16]}... menjadi {recalc[:16]}... dan membatalkan tanda tangan validator."
-                )
-            return "Uji Tampering selesai."
+                return False, "Uji Tampering: Minimal diperlukan 2 blok (Genesis + 1 blok transaksi)."
+            idx = max(1, min(target_index, len(self.chain) - 1))
+            if self.chain[idx]["transactions_data"]:
+                self.chain[idx]["transactions_data"][0]["_tampered_payload"] = "DATA_DIMANIPULASI_PENYERANG"
+            return (
+                True,
+                f"Simulasi Tampering diterapkan pada Blok #{idx} di memori node! "
+                f"Klik 'Verifikasi Integritas Seluruh Chain PoA' untuk memeriksa indeks blok yang rusak.",
+            )
+
+    def replay_dan_pulihkan_state(self) -> tuple[bool, str, dict]:
+        """Memuat ulang rantai bersih dari ledger/peer dan me-replay seluruh state dari Blok #0."""
+        with self.lock:
+            disk_chain, _ = self.storage.load_chain_and_state()
+            if disk_chain and is_chain_valid(disk_chain, slot_duration=SLOT_DURATION_SEC):
+                clean_chain = disk_chain
+            else:
+                clean_chain = self.chain
+
+            ok, msg, bad_idx = is_chain_valid_detailed(clean_chain, slot_duration=SLOT_DURATION_SEC)
+            if not ok:
+                return False, f"Gagal replay: Rantai rusak pada Blok #{bad_idx} ({msg}).", self.current_state
+
+            rebuilt_state = get_state_at_chain(clean_chain)
+            self.chain = clean_chain
+            self.current_state = rebuilt_state
+            self.seen_block_hashes = {_block_hash_from_dict(b) for b in clean_chain}
+            self.storage.replace_full_chain(clean_chain, rebuilt_state)
+            return (
+                True,
+                f"Replay berhasil! Seluruh state dibangun ulang dari Blok #0 hingga Blok #{len(clean_chain) - 1}.",
+                rebuilt_state,
+            )
 
     def handle_request(self, req: dict, client_ip: str = "") -> dict:
         action = req.get("action", "")
@@ -602,11 +627,14 @@ class PoABlockchainNode:
                     "node_identity": NODE_IDENTITY,
                     "public_addr": PUBLIC_ADDR,
                     "node_public_key": self.pub_key_hex,
+                    "consensus": "Proof of Authority (PoA)",
+                    "slot_duration_sec": SLOT_DURATION_SEC,
                     "is_validator": self.is_validator(),
                     "active_validator_id": self.get_active_validator_id(),
                     "peers_count": len(self.peers),
                     "peers": sorted(self.peers),
                     "mempool_size": len(self.mempool),
+                    "contract_info": SmartContractERDK.read_contract_info(self.current_state),
                     "chain": self.chain,
                     "current_state": self.current_state,
                 }
@@ -622,26 +650,54 @@ class PoABlockchainNode:
         if action == "CEK_KUOTA":
             pub = req.get("pub_key", "").strip()
             with self.lock:
-                period = self.current_state.get("current_period", 1)
-                rec = self.current_state.get("petani", {}).get(f"{period}:{pub}", {})
+                info = SmartContractERDK.read_kuota_petani(self.current_state, pub)
                 return {
                     "status": "OK",
-                    "nonce": rec.get("nonce", 0),
-                    "sisa_kuota_kg": rec.get("sisa_kuota_kg", 0),
+                    "nonce": info["nonce"],
+                    "sisa_kuota_kg": info["sisa_kuota_kg"],
+                    "data": info,
                 }
 
         if action == "CEK_KARUNG":
             kode = req.get("kode_karung", "").strip()
             with self.lock:
-                krg = self.current_state.get("karung_pupuk", {}).get(kode)
+                krg = SmartContractERDK.read_status_karung(self.current_state, kode)
                 if not krg:
                     return {"status": "ERROR", "error": f"Karung {kode} tidak ditemukan di blockchain."}
                 if krg.get("status") != "STOK_KIOS":
                     return {"status": "ERROR", "error": f"Karung {kode} berstatus {krg.get('status')}, tidak bisa ditebus."}
-                return {"status": "OK", "berat_kg": krg["berat_kg"], "kios_id": krg["kios_id"]}
+                return {"status": "OK", "berat_kg": krg["berat_kg"], "kios_id": krg["kios_id"], "data": krg}
+
+        if action == "CONTRACT_READ":
+            fn = req.get("function", "").strip()
+            with self.lock:
+                if fn == "read_contract_info":
+                    return {"status": "OK", "result": SmartContractERDK.read_contract_info(self.current_state)}
+                if fn == "read_kuota_petani":
+                    return {"status": "OK", "result": SmartContractERDK.read_kuota_petani(self.current_state, req.get("pub_key", ""))}
+                if fn == "read_status_karung":
+                    return {"status": "OK", "result": SmartContractERDK.read_status_karung(self.current_state, req.get("kode_karung", ""))}
+                if fn == "read_daftar_petani_onchain":
+                    return {"status": "OK", "result": SmartContractERDK.read_daftar_petani_onchain(self.current_state)}
+                if fn == "read_riwayat_kuota":
+                    return {"status": "OK", "result": SmartContractERDK.read_riwayat_kuota(self.current_state, req.get("pub_key"))}
+                return {"status": "ERROR", "error": f"Fungsi baca smart contract tidak dikenal: {fn}"}
+
+        if action == "VERIFY_CHAIN":
+            ok, msg, bad_idx = self.verifikasi_rantai_lokal()
+            return {"status": "OK" if ok else "ERROR", "valid": ok, "pesan": msg, "corrupted_index": bad_idx}
 
         if action == "TAMPER_TEST":
-            return {"status": "OK", "pesan": self.jalankan_uji_tampering()}
+            ok, msg = self.jalankan_uji_tampering(int(req.get("target_index", 1)))
+            return {"status": "OK" if ok else "ERROR", "pesan": msg}
+
+        if action == "REPLAY_STATE":
+            ok, msg, rebuilt_state = self.replay_dan_pulihkan_state()
+            return {
+                "status": "OK" if ok else "ERROR",
+                "pesan": msg,
+                "current_state": rebuilt_state,
+            }
 
         return {"status": "ERROR", "error": f"Aksi P2P tidak dikenal: {action}"}
 
@@ -701,9 +757,10 @@ class PoABlockchainNode:
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind((NODE_HOST, NODE_PORT))
         srv.listen(64)
+        contract_addr = SmartContractERDK.read_contract_info(self.current_state).get("address", "-")
         print(
             f"[{NODE_IDENTITY}] Node PoA aktif di {NODE_HOST}:{NODE_PORT} (Advertise: {PUBLIC_ADDR}) | "
-            f"Validator: {self.get_active_validator_id() or 'OBSERVER'} | Storage: SQLite WAL"
+            f"Contract: {contract_addr} | Validator: {self.get_active_validator_id() or 'OBSERVER'}"
         )
         while True:
             conn, addr = srv.accept()
