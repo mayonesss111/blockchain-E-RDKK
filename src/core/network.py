@@ -40,7 +40,9 @@ def is_valid_peer_addr(addr: str) -> bool:
     addr = (addr or "").strip()
     if not PEER_ADDR_RE.match(addr):
         return False
-    _, port_s = addr.rsplit(":", 1)
+    host, port_s = addr.rsplit(":", 1)
+    if host in ("0.0.0.0", "::", ""):
+        return False
     port = int(port_s)
     return 1 <= port <= 65535
 
@@ -74,3 +76,20 @@ def send_tcp_request(target_addr: str, payload: dict, timeout: float = 3.0) -> d
         return json.loads(b"".join(chunks).decode("utf-8"))
     except Exception as e:
         return {"status": "ERROR", "error": f"Koneksi ke {target_addr} gagal: {e}"}
+
+
+def send_handshake_peers(target_addr: str, sender_addr: str, known_peers: list[str], timeout: float = 2.5) -> list[str]:
+    """Mengirim pesan HANDSHAKE_PEERS ke node tujuan dan mengembalikan daftar alamat peer yang valid."""
+    resp = send_tcp_request(
+        target_addr,
+        {
+            "type": "HANDSHAKE_PEERS",
+            "action": "HANDSHAKE_PEERS",
+            "sender_addr": sender_addr,
+            "known_peers": known_peers,
+        },
+        timeout=timeout,
+    )
+    if resp and isinstance(resp.get("peers"), list):
+        return [p.strip() for p in resp["peers"] if is_valid_peer_addr(p)]
+    return []

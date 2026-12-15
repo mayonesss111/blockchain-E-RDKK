@@ -18,11 +18,39 @@ class SmartContractERDK:
     """Smart Contract deterministik untuk tata kelola & penyaluran pupuk bersubsidi e-RDKK."""
 
     CONTRACT_NAME = "SmartContractERDK"
-    CONTRACT_VERSION = "1.0.0"
+    CONTRACT_VERSION = "2.0.0"
+
+    # Aturan baku alokasi pupuk bersubsidi (ditegakkan oleh Smart Contract)
+    MAX_LUAS_LAHAN_M2 = 20_000  # Plafon regulasi: maksimal 2 hektare (20.000 m2) per petani
+    DOSIS_PUPUK_KG_PER_HA = {
+        "PADI": 300,          # 300 kg / ha (200 kg Urea + 100 kg NPK)
+        "JAGUNG": 350,        # 350 kg / ha
+        "KEDELAI": 150,       # 150 kg / ha
+        "HORTIKULTURA": 250,  # 250 kg / ha
+    }
+
+    @classmethod
+    def hitung_kuota_pupuk(cls, luas_lahan_m2: int, komoditas: str = "PADI") -> int:
+        """Menghitung kuota pupuk (kg) secara deterministik berdasarkan luas lahan (m2) & komoditas."""
+        kom = (komoditas or "PADI").strip().upper()
+        if kom not in cls.DOSIS_PUPUK_KG_PER_HA:
+            raise ValueError(f"Komoditas '{kom}' tidak terdaftar dalam skema subsidi.")
+        luas = int(luas_lahan_m2)
+        if luas <= 0:
+            raise ValueError("Luas lahan harus lebih besar dari 0 m2.")
+        luas_efektif = min(luas, cls.MAX_LUAS_LAHAN_M2)
+        dosis = cls.DOSIS_PUPUK_KG_PER_HA[kom]
+        return (luas_efektif * dosis) // 10_000
+
+    @classmethod
+    def read_aturan_kuota(cls) -> dict:
+        return {
+            "max_luas_lahan_m2": cls.MAX_LUAS_LAHAN_M2,
+            "dosis_kg_per_ha": copy.deepcopy(cls.DOSIS_PUPUK_KG_PER_HA),
+        }
 
     @classmethod
     def deploy_contract(cls, deployer_id: str = "GENESIS", genesis_ts: float = 0) -> dict:
-        """Menghasilkan metadata deployment & alamat smart contract deterministik (Checkpoint 6)."""
         raw = f"{cls.CONTRACT_NAME}:{cls.CONTRACT_VERSION}:{deployer_id}:{genesis_ts}"
         contract_addr = "0x" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:40]
         return {
@@ -31,8 +59,11 @@ class SmartContractERDK:
             "version": cls.CONTRACT_VERSION,
             "deployer": deployer_id,
             "deployed_at": genesis_ts,
+            "quota_rules": cls.read_aturan_kuota(),
             "read_functions": [
                 "read_contract_info",
+                "read_aturan_kuota",
+                "hitung_kuota_pupuk",
                 "read_kuota_petani",
                 "read_status_karung",
                 "read_daftar_petani_onchain",
@@ -40,10 +71,8 @@ class SmartContractERDK:
                 "get_active_validators",
             ],
             "write_functions": [
-                "REGISTER_PETANI",
-                "APPROVE_PETANI",
-                "TEBUS_PUPUK",
                 "UPDATE_MERKLE_ROOT",
+                "TEBUS_PUPUK",
                 "SET_NEW_QUOTA_PERIOD",
                 "UPDATE_KUOTA_PETANI",
                 "UPDATE_FARMER_KEY",
@@ -72,9 +101,9 @@ class SmartContractERDK:
             "period": target_period,
             "pub_key": pub,
             "nama": reg.get("nama", ""),
-            "status": rec.get("status", reg.get("status", "UNREGISTERED")),
+            "status": rec.get("status", reg.get("status", "MERKLE_WHITELIST")),
             "nonce": rec.get("nonce", 0),
-            "kuota_awal_kg": reg.get("kuota_awal_kg", 0),
+            "kuota_awal_kg": rec.get("kuota_awal_kg", reg.get("kuota_awal_kg", 0)),
             "sisa_kuota_kg": rec.get("sisa_kuota_kg", 0),
             "block_index": rec.get("block_index", reg.get("block_index")),
         }
@@ -91,15 +120,15 @@ class SmartContractERDK:
     @staticmethod
     def read_daftar_petani_onchain(state: dict, period: int | None = None) -> list[dict]:
         target_period = period if period is not None else state.get("current_period", 1)
-        registry = state.get("petani_registry", {})
         petani_period = state.get("petani", {})
+        prefix = f"{target_period}:"
         out = []
-        for pub, reg in registry.items():
-            item = copy.deepcopy(reg)
-            p_rec = petani_period.get(f"{target_period}:{pub}", {})
-            item["sisa_kuota_kg"] = p_rec.get("sisa_kuota_kg", reg.get("kuota_awal_kg", 0))
-            item["nonce"] = p_rec.get("nonce", 0)
-            item["last_block_index"] = p_rec.get("block_index", reg.get("block_index"))
+        for key, p_rec in petani_period.items():
+            if not key.startswith(prefix):
+                continue
+            pub = key[len(prefix):]
+            item = copy.deepcopy(p_rec)
+            item["pub_key"] = pub
             out.append(item)
         return out
 
@@ -111,31 +140,18 @@ class SmartContractERDK:
         return [copy.deepcopy(h) for h in history if h.get("pub_key") == pub_key.strip()]
 
     @staticmethod
-    def _decode_embedding(face_code: str) -> list[float] | None:
-        code = (face_code or "").strip()
-        if not code.startswith("FACEEMB1:"):
-            return None
-        parts = code.split(":", 1)[1].strip().split(",")
-        if len(parts) != 128:
-            return None
-        try:
-            return [float(x) for x in parts]
-        except ValueError:
-            return None
-
-    @classmethod
-    def _is_duplicate_face(cls, code_a: str, code_b: str) -> tuple[bool, float]:
-        emb_a = cls._decode_embedding(code_a)
-        emb_b = cls._decode_embedding(code_b)
-        if emb_a is not None and emb_b is not None:
-            dist = math.sqrt(sum((a - b) ** 2 for a, b in zip(emb_a, emb_b)))
-            return dist <= FACE_DEDUP_DISTANCE, dist
-        same_raw = bool(code_a.strip()) and code_a.strip() == code_b.strip()
-        return same_raw, (0.0 if same_raw else 1.0)
-
-    @staticmethod
-    def buat_leaf_erdkk(pub_key: str, id_lahan: str, wilayah_kode: str, kuota_awal_kg: int) -> str:
-        raw = f"{pub_key.strip()}:{id_lahan.strip().upper()}:{wilayah_kode.strip().upper()}:{int(kuota_awal_kg)}"
+    def buat_leaf_erdkk(
+        pub_key: str,
+        id_lahan: str,
+        wilayah_kode: str,
+        luas_lahan_m2: int,
+        komoditas: str,
+        kuota_awal_kg: int,
+    ) -> str:
+        raw = (
+            f"{pub_key.strip()}:{id_lahan.strip().upper()}:{wilayah_kode.strip().upper()}:"
+            f"{int(luas_lahan_m2)}:{komoditas.strip().upper()}:{int(kuota_awal_kg)}"
+        )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     @staticmethod
@@ -206,8 +222,6 @@ class SmartContractERDK:
         tipe = tx.get("tipe", "")
         eval_now = float(reference_ts) if reference_ts is not None else time.time()
         handlers = {
-            "REGISTER_PETANI": cls._exec_register_petani,
-            "APPROVE_PETANI": cls._exec_approve_petani,
             "TEBUS_PUPUK": cls._exec_tebus_pupuk,
             "UPDATE_MERKLE_ROOT": cls._exec_update_merkle_root,
             "SET_NEW_QUOTA_PERIOD": cls._exec_set_new_quota_period,
@@ -221,7 +235,7 @@ class SmartContractERDK:
         }
         handler = handlers.get(tipe)
         if not handler:
-            return False, f"Tipe transaksi tidak dikenal: {tipe}", current_state
+            return False, f"Tipe transaksi tidak dikenal atau ditolak on-chain: {tipe}", current_state
         state = copy.deepcopy(current_state)
         return handler(tx, state, current_state, eval_now, block_index)
 
@@ -229,106 +243,12 @@ class SmartContractERDK:
     # HANDLER FUNGSI WRITE SMART CONTRACT
     # ------------------------------------------------------------------
     @classmethod
-    def _exec_register_petani(cls, tx: dict, state: dict, orig: dict, eval_now: float, block_index: int | None):
-        pub_hex = tx.get("pub_key", "").strip()
-        nik_hash = tx.get("nik_hash", "").strip()
-        kk_hash = tx.get("kk_hash", "").strip()
-        nama = tx.get("nama", "").strip()
-        id_lahan = tx.get("id_lahan", "").strip().upper()
-        wilayah_kode = tx.get("wilayah_kode", "").strip().upper()
-        face_code = tx.get("face_code", "").strip()
-        kuota_awal_kg = int(tx.get("kuota_awal_kg", 100))
-        ts = tx.get("timestamp", 0)
-        sig = tx.get("signature", "")
-
-        if len(pub_hex) != 66 or not nik_hash or not kk_hash or not nama or not id_lahan or not face_code:
-            return False, "Data pendaftaran petani on-chain tidak lengkap.", orig
-        if kuota_awal_kg <= 0:
-            return False, "Kuota awal petani harus lebih dari 0 kg.", orig
-
-        reg_msg = f"REG_PETANI:{pub_hex}:{id_lahan}:{wilayah_kode}:{kuota_awal_kg}:{ts}"
-        if not verify_signature_ecc(pub_hex, reg_msg, sig):
-            return False, "Tanda tangan ECDSA pendaftaran petani tidak valid.", orig
-
-        registry = state.setdefault("petani_registry", {})
-        if pub_hex in registry:
-            return False, "Public key petani sudah terdaftar on-chain.", orig
-        for existing in registry.values():
-            if existing.get("nik_hash") == nik_hash:
-                return False, "NIK-HMAC petani sudah terdaftar on-chain.", orig
-            if existing.get("status") in ("PENDING", "APPROVED"):
-                if existing.get("kk_hash") == kk_hash:
-                    return False, "KK-HMAC sudah digunakan penerima lain.", orig
-                if existing.get("id_lahan", "").upper() == id_lahan:
-                    return False, f"ID Lahan {id_lahan} sudah terdaftar.", orig
-                dup_face, dist = cls._is_duplicate_face(face_code, existing.get("face_code", ""))
-                if dup_face:
-                    return (
-                        False,
-                        f"Ditolak Smart Contract: Wajah biometrik sudah terdaftar pada akun lain "
-                        f"(jarak vektor: {dist:.3f}, batas: {FACE_DEDUP_DISTANCE}).",
-                        orig,
-                    )
-
-        registry[pub_hex] = {
-            "nik_hash": nik_hash,
-            "kk_hash": kk_hash,
-            "nama": nama,
-            "id_lahan": id_lahan,
-            "wilayah_kode": wilayah_kode,
-            "pub_key": pub_hex,
-            "face_code": face_code,
-            "kuota_awal_kg": kuota_awal_kg,
-            "status": "PENDING",
-            "created_at": tx.get("created_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(ts))),
-            "block_index": block_index,
-        }
-        return True, "OK", state
-
-    @classmethod
-    def _exec_approve_petani(cls, tx: dict, state: dict, orig: dict, eval_now: float, block_index: int | None):
-        val_id = tx.get("validator_pengirim", DINAS_VALIDATOR_ID).strip()
-        if val_id != DINAS_VALIDATOR_ID:
-            return False, f"Akses ditolak: Hanya {DINAS_VALIDATOR_ID} yang berwenang menyetujui petani.", orig
-        pub_val = cls._get_active_validator_pub(state, val_id)
-        if not pub_val:
-            return False, "Validator Dinas tidak aktif.", orig
-
-        farmer_pub = tx.get("pub_key", "").strip()
-        new_root = tx.get("new_merkle_root", "").strip()
-        ts = tx.get("timestamp", 0)
-        if not verify_signature_ecc(pub_val, f"APPROVE_PETANI:{farmer_pub}:{new_root}:{ts}", tx.get("signature", "")):
-            return False, "Tanda tangan APPROVE_PETANI tidak valid.", orig
-
-        registry = state.setdefault("petani_registry", {})
-        if farmer_pub not in registry:
-            return False, "Data pendaftaran petani tidak ditemukan di registry on-chain.", orig
-
-        reg = registry[farmer_pub]
-        reg["status"] = "APPROVED"
-        reg["block_index"] = block_index
-        reg["approved_block_index"] = block_index
-
-        period = state.get("current_period", 1)
-        p_key = f"{period}:{farmer_pub}"
-        state.setdefault("petani", {})[p_key] = {
-            "sisa_kuota_kg": int(reg["kuota_awal_kg"]),
-            "nonce": state.get("petani", {}).get(p_key, {}).get("nonce", 0),
-            "status": "ACTIVE",
-            "id_lahan": reg["id_lahan"],
-            "wilayah_kode": reg["wilayah_kode"],
-            "block_index": block_index,
-        }
-        state["erdkk_merkle_root"] = new_root
-        if "total_kuota_terdaftar_kg" in tx:
-            state["total_kuota_terdaftar_kg"] = int(tx["total_kuota_terdaftar_kg"])
-        return True, "OK", state
-
-    @classmethod
     def _exec_tebus_pupuk(cls, tx: dict, state: dict, orig: dict, eval_now: float, block_index: int | None):
         pub_hex = tx.get("public_key_petani_hex", "").strip()
         id_lahan = tx.get("id_lahan", "").strip().upper()
         wilayah_kode = tx.get("wilayah_kode", "").strip().upper()
+        luas_lahan_m2 = int(tx.get("luas_lahan_m2", 0))
+        komoditas = tx.get("komoditas", "PADI").strip().upper()
         kuota_awal_kg = int(tx.get("kuota_awal_kg", 0))
         merkle_proof = tx.get("merkle_proof", [])
         jumlah_kg = int(tx.get("jumlah_kg", 0))
@@ -342,6 +262,20 @@ class SmartContractERDK:
 
         if not karung_list or jumlah_kg <= 0:
             return False, "Daftar karung kosong atau berat tidak valid.", orig
+
+        # 1. Validasi & hitung ulang kuota berdasarkan rumus Smart Contract
+        try:
+            expected_kuota = cls.hitung_kuota_pupuk(luas_lahan_m2, komoditas)
+        except ValueError as e:
+            return False, f"Ditolak Smart Contract: {e}", orig
+
+        if kuota_awal_kg != expected_kuota:
+            return (
+                False,
+                f"Ditolak Smart Contract: Kuota ({kuota_awal_kg} kg) tidak sesuai kalkulasi lahan "
+                f"{luas_lahan_m2} m2 komoditas {komoditas} (seharusnya {expected_kuota} kg).",
+                orig,
+            )
 
         kios_reg = state.get("kios_terdaftar", {}).get(kios_id)
         if not kios_reg:
@@ -365,20 +299,24 @@ class SmartContractERDK:
         if not verify_signature_ecc(kios_pub, oracle_msg, oracle_sig):
             return False, "Tanda tangan tiket Oracle/Kios tidak valid.", orig
 
-        leaf = cls.buat_leaf_erdkk(pub_hex, id_lahan, wilayah_kode, kuota_awal_kg)
+        # 2. Verifikasi Merkle Proof terhadap Whitelist Root On-Chain
+        leaf = cls.buat_leaf_erdkk(pub_hex, id_lahan, wilayah_kode, luas_lahan_m2, komoditas, expected_kuota)
         if not cls.verifikasi_merkle_proof(leaf, merkle_proof, erdkk_root):
-            return False, "Merkle Proof e-RDKK tidak valid atau petani belum disetujui.", orig
+            return False, "Merkle Proof e-RDKK tidak valid atau petani belum masuk whitelist on-chain.", orig
 
         period = state.get("current_period", 1)
         p_key = f"{period}:{pub_hex}"
         petani_rec = state.setdefault("petani", {}).get(
             p_key,
             {
-                "sisa_kuota_kg": kuota_awal_kg,
+                "kuota_awal_kg": expected_kuota,
+                "sisa_kuota_kg": expected_kuota,
                 "nonce": 0,
                 "status": "ACTIVE",
                 "id_lahan": id_lahan,
                 "wilayah_kode": wilayah_kode,
+                "luas_lahan_m2": luas_lahan_m2,
+                "komoditas": komoditas,
                 "block_index": block_index,
             },
         )
@@ -431,29 +369,14 @@ class SmartContractERDK:
         if not pub:
             return False, "Validator Dinas tidak aktif.", orig
         new_root = tx.get("new_merkle_root", "").strip()
+        if len(new_root) != 64:
+            return False, "Format Merkle Root harus 64 karakter hex SHA-256.", orig
         ts = tx.get("timestamp", 0)
         if not verify_signature_ecc(pub, f"MERKLE:{new_root}:{ts}", tx.get("signature", "")):
             return False, "Tanda tangan UPDATE_MERKLE_ROOT tidak valid.", orig
 
-        approved_pubs = set(tx.get("approved_pub_keys", []))
-        period = state.get("current_period", 1)
-        for apub in approved_pubs:
-            if apub in state.get("petani_registry", {}):
-                reg = state["petani_registry"][apub]
-                reg["status"] = "APPROVED"
-                reg["block_index"] = block_index
-                p_key = f"{period}:{apub}"
-                if p_key not in state.setdefault("petani", {}):
-                    state["petani"][p_key] = {
-                        "sisa_kuota_kg": int(reg["kuota_awal_kg"]),
-                        "nonce": 0,
-                        "status": "ACTIVE",
-                        "id_lahan": reg["id_lahan"],
-                        "wilayah_kode": reg["wilayah_kode"],
-                        "block_index": block_index,
-                    }
-
         state["erdkk_merkle_root"] = new_root
+        state["merkle_updated_block"] = block_index
         if "total_kuota_terdaftar_kg" in tx:
             state["total_kuota_terdaftar_kg"] = int(tx["total_kuota_terdaftar_kg"])
         return True, "OK", state
@@ -488,46 +411,42 @@ class SmartContractERDK:
         if not pub:
             return False, "Validator Dinas tidak aktif.", orig
         farmer_pub = tx.get("pub_key", "").strip()
+        luas_lahan_m2 = int(tx.get("luas_lahan_m2", 0))
+        komoditas = tx.get("komoditas", "PADI").strip().upper()
         kuota_baru = int(tx.get("kuota_baru_kg", 0))
         new_root = tx.get("new_merkle_root", "").strip()
         ts = tx.get("timestamp", 0)
-        if kuota_baru < 0:
-            return False, "Kuota baru tidak boleh negatif.", orig
+
+        try:
+            expected_kuota = cls.hitung_kuota_pupuk(luas_lahan_m2, komoditas)
+        except ValueError as e:
+            return False, str(e), orig
+        if kuota_baru != expected_kuota:
+            return False, f"Kuota baru ({kuota_baru} kg) tidak sesuai rumus lahan ({expected_kuota} kg).", orig
+
         if not verify_signature_ecc(pub, f"KUOTA:{farmer_pub}:{kuota_baru}:{new_root}:{ts}", tx.get("signature", "")):
             return False, "Tanda tangan UPDATE_KUOTA_PETANI tidak valid.", orig
 
         period = state.get("current_period", 1)
         p_key = f"{period}:{farmer_pub}"
-        reg = state.get("petani_registry", {}).get(farmer_pub)
         petani_map = state.setdefault("petani", {})
+        kuota_lama = int(tx.get("kuota_lama_kg", 0))
 
         if p_key in petani_map:
-            kuota_lama = int(petani_map[p_key].get("sisa_kuota_kg", 0))
+            kuota_lama = int(petani_map[p_key].get("sisa_kuota_kg", kuota_lama))
+            petani_map[p_key]["kuota_awal_kg"] = kuota_baru
             petani_map[p_key]["sisa_kuota_kg"] = kuota_baru
+            petani_map[p_key]["luas_lahan_m2"] = luas_lahan_m2
+            petani_map[p_key]["komoditas"] = komoditas
             petani_map[p_key]["block_index"] = block_index
-        elif reg:
-            kuota_lama = int(reg.get("kuota_awal_kg", 0))
-            petani_map[p_key] = {
-                "sisa_kuota_kg": kuota_baru,
-                "nonce": 0,
-                "status": "ACTIVE",
-                "id_lahan": reg["id_lahan"],
-                "wilayah_kode": reg["wilayah_kode"],
-                "block_index": block_index,
-            }
-        else:
-            kuota_lama = int(tx.get("kuota_lama_kg", 0))
-
-        if reg:
-            reg["kuota_awal_kg"] = kuota_baru
-            reg["block_index"] = block_index
 
         state.setdefault("riwayat_kuota", []).append(
             {
                 "block_index": block_index,
                 "period": period,
                 "pub_key": farmer_pub,
-                "nama_petani": tx.get("nama_petani") or (reg.get("nama") if reg else farmer_pub[:16]),
+                "luas_lahan_m2": luas_lahan_m2,
+                "komoditas": komoditas,
                 "kuota_lama_kg": kuota_lama,
                 "kuota_baru_kg": kuota_baru,
                 "timestamp": ts,
@@ -559,11 +478,6 @@ class SmartContractERDK:
             rec = state["petani"].pop(old_key)
             rec["block_index"] = block_index
             state["petani"][new_key] = rec
-        if old_pub in state.get("petani_registry", {}):
-            reg = state["petani_registry"].pop(old_pub)
-            reg["pub_key"] = new_pub
-            reg["block_index"] = block_index
-            state["petani_registry"][new_pub] = reg
         return True, "OK", state
 
     @classmethod
@@ -585,9 +499,6 @@ class SmartContractERDK:
         if p_key in state.get("petani", {}):
             state["petani"][p_key]["status"] = "REVOKED"
             state["petani"][p_key]["block_index"] = block_index
-        if farmer_pub in state.get("petani_registry", {}):
-            state["petani_registry"][farmer_pub]["status"] = "REVOKED"
-            state["petani_registry"][farmer_pub]["block_index"] = block_index
         return True, "OK", state
 
     @classmethod

@@ -24,8 +24,7 @@ FACE_SIMILARITY_THRESHOLD = float(os.environ.get("FACE_SIMILARITY_THRESHOLD", "0
 _CHALLENGE_RAW = os.environ.get("CHALLENGE_SECRET", "").strip()
 if not _CHALLENGE_RAW:
     raise RuntimeError(
-        "Environment variable CHALLENGE_SECRET belum disetel. "
-        "Jalankan 'python src/keygen.py --env > .env' terlebih dahulu."
+        "Environment variable CHALLENGE_SECRET belum disetel pada portal off-chain."
     )
 CHALLENGE_SECRET = _CHALLENGE_RAW.encode("utf-8")
 CHALLENGE_TTL_SEC = 180.0
@@ -90,17 +89,6 @@ def decode_face_embedding(face_code: str) -> list[float] | None:
         return None
 
 
-def decode_legacy_face_vector(face_code: str) -> list[float] | None:
-    code = (face_code or "").strip()
-    if not code.startswith("FACEVEC1:"):
-        return None
-    hex_part = code.split(":", 1)[1].strip()
-    if len(hex_part) < 64 or len(hex_part) % 2 != 0:
-        return None
-    raw = bytes.fromhex(hex_part)
-    return [float(b - 256 if b > 127 else b) for b in raw]
-
-
 def verifikasi_kecocokan_wajah(stored_code: str, live_code: str) -> tuple[bool, float, float]:
     stored_emb = decode_face_embedding(stored_code)
     live_emb = decode_face_embedding(live_code)
@@ -110,23 +98,12 @@ def verifikasi_kecocokan_wajah(stored_code: str, live_code: str) -> tuple[bool, 
         score = max(0.0, min(1.0, 1.0 - (dist / 1.2)))
         return dist <= FACE_MAX_DISTANCE, score, dist
 
-    stored_vec = decode_legacy_face_vector(stored_code)
-    live_vec = decode_legacy_face_vector(live_code)
-    if stored_vec is not None and live_vec is not None and len(stored_vec) == len(live_vec):
-        dot = sum(a * b for a, b in zip(stored_vec, live_vec))
-        norm_a = math.sqrt(sum(a * a for a in stored_vec))
-        norm_b = math.sqrt(sum(b * b for b in live_vec))
-        if norm_a == 0.0 or norm_b == 0.0:
-            return False, 0.0, 1.0
-        sim = max(0.0, min(1.0, dot / (norm_a * norm_b)))
-        return sim >= FACE_SIMILARITY_THRESHOLD, sim, round(1.0 - sim, 4)
-
     matched = stored_code.strip() == live_code.strip() and bool(stored_code.strip())
     return matched, (1.0 if matched else 0.0), (0.0 if matched else 1.0)
 
 
 class OffChainDatabase:
-    """Konektor database off-chain ke tabel public.farmers Supabase (dengan fallback SQLite)."""
+    """Database off-chain khusus portal pendaftaran & verifikasi Dinas (Supabase / SQLite)."""
 
     def __init__(self, sqlite_path: str = "data/erdkk_offchain.db"):
         self.supabase_url = os.environ.get("SUPABASE_URL", "").strip().rstrip("/")
@@ -136,9 +113,9 @@ class OffChainDatabase:
         self.challenges = LivenessChallengeManager()
 
         if self.use_supabase:
-            print(f"[DB] Terhubung ke Supabase: {self.supabase_url}/rest/v1/farmers")
+            print(f"[OFFCHAIN-DB] Terhubung ke Supabase: {self.supabase_url}/rest/v1/farmers")
         else:
-            print(f"[DB] SUPABASE_URL belum disetel, menggunakan SQLite lokal: {self.sqlite_path}")
+            print(f"[OFFCHAIN-DB] Menggunakan SQLite lokal terisolasi: {self.sqlite_path}")
             self._init_sqlite()
 
     def _init_sqlite(self):
@@ -153,9 +130,11 @@ class OffChainDatabase:
                     nama TEXT NOT NULL,
                     id_lahan TEXT NOT NULL,
                     wilayah_kode TEXT NOT NULL,
+                    luas_lahan_m2 INTEGER NOT NULL DEFAULT 5000,
+                    komoditas TEXT NOT NULL DEFAULT 'PADI',
                     pub_key TEXT UNIQUE NOT NULL,
                     face_code TEXT NOT NULL,
-                    kuota_awal_kg INTEGER NOT NULL DEFAULT 100,
+                    kuota_awal_kg INTEGER NOT NULL DEFAULT 150,
                     merkle_proof TEXT NOT NULL DEFAULT '[]',
                     status TEXT NOT NULL DEFAULT 'PENDING',
                     created_at TEXT NOT NULL
@@ -182,16 +161,23 @@ class OffChainDatabase:
             detail = e.read().decode("utf-8", errors="ignore")
             raise RuntimeError(f"Supabase HTTP {e.code}: {detail}") from e
 
+    @staticmethod
+    def _normalize_row(r: dict) -> dict:
+        row = dict(r)
+        if isinstance(row.get("merkle_proof"), str):
+            row["merkle_proof"] = json.loads(row["merkle_proof"] or "[]")
+        row["luas_lahan_m2"] = int(row.get("luas_lahan_m2") or 5000)
+        row["komoditas"] = (row.get("komoditas") or "PADI").upper()
+        row["kuota_awal_kg"] = SmartContractERDK.hitung_kuota_pupuk(row["luas_lahan_m2"], row["komoditas"])
+        return row
+
     def list_semua_petani(self, status: str | None = None) -> list[dict]:
         if self.use_supabase:
             q = "?select=*&order=created_at.asc"
             if status:
                 q += f"&status=eq.{urllib.parse.quote(status)}"
             rows = self._sb_request("GET", q)
-            for r in rows:
-                if isinstance(r.get("merkle_proof"), str):
-                    r["merkle_proof"] = json.loads(r["merkle_proof"])
-            return rows
+            return [self._normalize_row(r) for r in rows]
 
         with sqlite3.connect(self.sqlite_path) as conn:
             conn.row_factory = sqlite3.Row
@@ -199,32 +185,29 @@ class OffChainDatabase:
                 rows = conn.execute("SELECT * FROM farmers WHERE status = ? ORDER BY created_at ASC", (status,)).fetchall()
             else:
                 rows = conn.execute("SELECT * FROM farmers ORDER BY created_at ASC").fetchall()
-            out = []
-            for r in rows:
-                d = dict(r)
-                d["merkle_proof"] = json.loads(d["merkle_proof"] or "[]")
-                out.append(d)
-            return out
+            return [self._normalize_row(dict(r)) for r in rows]
 
     def cari_by_nik(self, nik: str) -> dict | None:
         n_hash = hmac_hash_identitas(nik)
         if self.use_supabase:
             rows = self._sb_request("GET", f"?nik_hash=eq.{n_hash}&select=*")
-            if not rows:
-                return None
-            r = rows[0]
-            if isinstance(r.get("merkle_proof"), str):
-                r["merkle_proof"] = json.loads(r["merkle_proof"])
-            return r
+            return self._normalize_row(rows[0]) if rows else None
 
         with sqlite3.connect(self.sqlite_path) as conn:
             conn.row_factory = sqlite3.Row
             row = conn.execute("SELECT * FROM farmers WHERE nik_hash = ?", (n_hash,)).fetchone()
-            if not row:
-                return None
-            d = dict(row)
-            d["merkle_proof"] = json.loads(d["merkle_proof"] or "[]")
-            return d
+            return self._normalize_row(dict(row)) if row else None
+
+    def cari_by_pubkey(self, pub_key: str) -> dict | None:
+        pk = (pub_key or "").strip()
+        if self.use_supabase:
+            rows = self._sb_request("GET", f"?pub_key=eq.{urllib.parse.quote(pk)}&select=*")
+            return self._normalize_row(rows[0]) if rows else None
+
+        with sqlite3.connect(self.sqlite_path) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT * FROM farmers WHERE pub_key = ?", (pk,)).fetchone()
+            return self._normalize_row(dict(row)) if row else None
 
     def cari_by_id(self, farmer_id: str) -> dict | None:
         for f in self.list_semua_petani():
@@ -232,27 +215,28 @@ class OffChainDatabase:
                 return f
         return None
 
-    def validasi_calon_petani(
+    def daftar_petani_offchain(
         self,
         nik: str,
         no_kk: str,
         nama: str,
         id_lahan: str,
         wilayah_kode: str,
+        luas_lahan_m2: int,
+        komoditas: str,
         face_code: str,
         pub_key: str = "",
         pin: str = "",
         challenge_token: str = "",
         liveness_ok: bool = True,
-        kuota_awal_kg: int = 100,
-        status_awal: str = "PENDING",
     ) -> tuple[bool, dict | str]:
-        """Memvalidasi pendaftaran petani dan menyiapkan record tanpa menulis ke DB sebelum node menerima TX."""
+        """Mendaftarkan petani murni di database off-chain (PENDING) tanpa menyentuh blockchain."""
         nik = nik.strip()
         no_kk = no_kk.strip()
         nama = nama.strip()
         id_lahan = id_lahan.strip().upper()
         wilayah_kode = wilayah_kode.strip().upper()
+        komoditas = (komoditas or "PADI").strip().upper()
         face_code = face_code.strip()
         pub_hex = pub_key.strip()
 
@@ -260,6 +244,11 @@ class OffChainDatabase:
             return False, "NIK minimal 6 digit."
         if not face_code:
             return False, "Data biometrik wajah wajib dipindai terlebih dahulu."
+
+        try:
+            kuota_otomatis_kg = SmartContractERDK.hitung_kuota_pupuk(int(luas_lahan_m2), komoditas)
+        except ValueError as e:
+            return False, str(e)
 
         if challenge_token:
             ok_chal, err_chal = self.challenges.consume_and_verify(challenge_token, liveness_ok)
@@ -278,13 +267,12 @@ class OffChainDatabase:
         k_hash = hmac_hash_identitas(no_kk)
         new_emb = decode_face_embedding(face_code)
 
-        semua = self.list_semua_petani()
-        for row in semua:
+        for row in self.list_semua_petani():
             if row["nik_hash"] == n_hash:
                 return False, "Ditolak: NIK ini sudah terdaftar di database e-RDKK."
             if row["status"] in ("PENDING", "APPROVED"):
                 if row["kk_hash"] == k_hash:
-                    return False, "Ditolak: Nomor Kartu Keluarga (KK) sudah digunakan penerima lain (aturan 1 KK = 1 kuota)."
+                    return False, "Ditolak: Nomor Kartu Keluarga (KK) sudah digunakan penerima lain (1 KK = 1 kuota)."
                 if row["id_lahan"].upper() == id_lahan:
                     return False, f"Ditolak: ID Lahan {id_lahan} sudah terdaftar."
 
@@ -294,8 +282,7 @@ class OffChainDatabase:
                     if dist <= FACE_DEDUP_DISTANCE:
                         return (
                             False,
-                            f"Ditolak: Wajah biometrik ini sudah terdaftar pada akun penerima lain "
-                            f"(jarak vektor: {dist:.3f}, batas: {FACE_DEDUP_DISTANCE}, aturan 1 orang = 1 identitas e-RDKK).",
+                            f"Ditolak: Wajah biometrik sudah terdaftar pada akun lain (jarak vektor: {dist:.3f}).",
                         )
                 elif row.get("face_code", "").strip() == face_code:
                     return False, "Ditolak: Data biometrik wajah sudah terdaftar pada akun lain."
@@ -306,35 +293,37 @@ class OffChainDatabase:
             "nama": nama,
             "id_lahan": id_lahan,
             "wilayah_kode": wilayah_kode,
+            "luas_lahan_m2": int(luas_lahan_m2),
+            "komoditas": komoditas,
             "pub_key": pub_hex,
             "face_code": face_code,
-            "kuota_awal_kg": int(kuota_awal_kg),
+            "kuota_awal_kg": kuota_otomatis_kg,
             "merkle_proof": [],
-            "status": status_awal,
+            "status": "PENDING",
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
-        return True, record
+        saved = self._simpan_record(record)
+        return True, saved
 
-    def simpan_record_petani(self, record: dict) -> dict:
+    def _simpan_record(self, record: dict) -> dict:
         rec = dict(record)
         if self.use_supabase:
             sb_rec = {k: v for k, v in rec.items() if k != "id"}
             inserted = self._sb_request("POST", body=sb_rec)
-            return inserted[0] if inserted else rec
+            return self._normalize_row(inserted[0]) if inserted else rec
 
         rec.setdefault("id", str(uuid.uuid4()))
-        rec.setdefault("created_at", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         with sqlite3.connect(self.sqlite_path) as conn:
             conn.execute(
                 """
-                INSERT INTO farmers (id, nik_hash, kk_hash, nama, id_lahan, wilayah_kode, pub_key, face_code, kuota_awal_kg, merkle_proof, status, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO farmers (id, nik_hash, kk_hash, nama, id_lahan, wilayah_kode, luas_lahan_m2, komoditas, pub_key, face_code, kuota_awal_kg, merkle_proof, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec["id"], rec["nik_hash"], rec["kk_hash"], rec["nama"],
-                    rec["id_lahan"], rec["wilayah_kode"], rec["pub_key"],
-                    rec["face_code"], rec["kuota_awal_kg"], json.dumps(rec.get("merkle_proof", [])),
-                    rec["status"], rec["created_at"],
+                    rec["id_lahan"], rec["wilayah_kode"], rec["luas_lahan_m2"], rec["komoditas"],
+                    rec["pub_key"], rec["face_code"], rec["kuota_awal_kg"],
+                    json.dumps(rec.get("merkle_proof", [])), rec["status"], rec["created_at"],
                 ),
             )
             conn.commit()
@@ -369,7 +358,12 @@ class OffChainDatabase:
                 (
                     f["pub_key"],
                     SmartContractERDK.buat_leaf_erdkk(
-                        f["pub_key"], f["id_lahan"], f["wilayah_kode"], int(f["kuota_awal_kg"])
+                        f["pub_key"],
+                        f["id_lahan"],
+                        f["wilayah_kode"],
+                        int(f["luas_lahan_m2"]),
+                        f["komoditas"],
+                        SmartContractERDK.hitung_kuota_pupuk(int(f["luas_lahan_m2"]), f["komoditas"]),
                     ),
                 )
                 for f in approved_list
@@ -410,137 +404,77 @@ class OffChainDatabase:
                     self._update_row_by_id(f["id"], {"merkle_proof": new_p})
         return root, proofs
 
-    def preview_merkle_setelah_perubahan(
-        self,
-        target_id_atau_nik: str,
-        by_id: bool = False,
-        new_status: str | None = None,
-        new_kuota_kg: int | None = None,
-    ) -> tuple[bool, dict | str]:
-        """Menghitung calon Merkle Root baru secara in-memory tanpa menulis ke DB sebelum node menerima TX."""
-        semua = copy.deepcopy(self.list_semua_petani())
-        target = None
-        if by_id:
-            for f in semua:
-                if str(f["id"]) == str(target_id_atau_nik):
-                    target = f
-                    break
-        else:
-            n_hash = hmac_hash_identitas(target_id_atau_nik)
-            for f in semua:
-                if f["nik_hash"] == n_hash:
-                    target = f
-                    break
-
+    def setujui_petani(self, farmer_id: str, luas_terverifikasi_m2: int | None = None, komoditas: str | None = None) -> tuple[bool, dict | str]:
+        target = self.cari_by_id(farmer_id)
         if not target:
-            return False, "Data petani tidak ditemukan di database."
-        if new_kuota_kg is not None and target["status"] != "APPROVED":
-            return False, f"Status petani masih {target['status']}, setujui terlebih dahulu."
+            return False, "Data pendaftar tidak ditemukan."
 
-        kuota_lama = int(target["kuota_awal_kg"])
-        if new_status is not None:
-            target["status"] = new_status
-        if new_kuota_kg is not None:
-            target["kuota_awal_kg"] = int(new_kuota_kg)
+        luas = int(luas_terverifikasi_m2) if luas_terverifikasi_m2 is not None else int(target["luas_lahan_m2"])
+        kom = (komoditas or target["komoditas"]).strip().upper()
+        try:
+            kuota_sc = SmartContractERDK.hitung_kuota_pupuk(luas, kom)
+        except ValueError as e:
+            return False, str(e)
 
-        approved = [f for f in semua if f["status"] == "APPROVED"]
-        new_root, _ = self._hitung_merkle_dari_daftar(approved)
-        total_kuota = sum(int(f["kuota_awal_kg"]) for f in approved)
-        return True, {
-            "target": target,
-            "kuota_lama_kg": kuota_lama,
-            "new_root": new_root,
-            "total_kuota_kg": total_kuota,
-        }
-
-    def setujui_petani(self, farmer_id: str) -> tuple[bool, str]:
-        self._update_row_by_id(farmer_id, {"status": "APPROVED"})
+        self._update_row_by_id(
+            farmer_id,
+            {
+                "luas_lahan_m2": luas,
+                "komoditas": kom,
+                "kuota_awal_kg": kuota_sc,
+                "status": "APPROVED",
+            },
+        )
         new_root, _ = self.bangun_merkle_tree(simpan_proof_ke_db=True)
-        return True, new_root
+        updated = self.cari_by_id(farmer_id)
+        return True, {"petani": updated, "new_root": new_root, "total_kuota_kg": self.total_kuota_disetujui()}
 
-    def nonaktifkan_petani(self, nik_atau_id: str, by_id: bool = False) -> tuple[bool, dict | str]:
-        target = self.cari_by_id(nik_atau_id) if by_id else self.cari_by_nik(nik_atau_id)
+    def ubah_lahan_dan_hitung_ulang(self, farmer_id: str, luas_baru_m2: int, komoditas_baru: str) -> tuple[bool, dict | str]:
+        target = self.cari_by_id(farmer_id)
         if not target:
             return False, "Data petani tidak ditemukan."
+        try:
+            kuota_baru = SmartContractERDK.hitung_kuota_pupuk(int(luas_baru_m2), komoditas_baru)
+        except ValueError as e:
+            return False, str(e)
 
-        self._update_row_by_id(target["id"], {"status": "REVOKED", "merkle_proof": []})
-        self.bangun_merkle_tree(simpan_proof_ke_db=True)
-        target["status"] = "REVOKED"
-        return True, target
+        kuota_lama = int(target["kuota_awal_kg"])
+        self._update_row_by_id(
+            farmer_id,
+            {
+                "luas_lahan_m2": int(luas_baru_m2),
+                "komoditas": komoditas_baru.strip().upper(),
+                "kuota_awal_kg": kuota_baru,
+            },
+        )
+        new_root, _ = self.bangun_merkle_tree(simpan_proof_ke_db=True)
+        updated = self.cari_by_id(farmer_id)
+        return True, {
+            "petani": updated,
+            "kuota_lama_kg": kuota_lama,
+            "kuota_baru_kg": kuota_baru,
+            "new_root": new_root,
+            "total_kuota_kg": self.total_kuota_disetujui(),
+        }
 
-    def update_kuota_offchain(self, nik: str, kuota_baru_kg: int) -> tuple[bool, dict | str]:
-        target = self.cari_by_nik(nik)
+    def nonaktifkan_petani(self, farmer_id: str) -> tuple[bool, dict | str]:
+        target = self.cari_by_id(farmer_id)
         if not target:
-            return False, "NIK petani tidak ditemukan di database."
-        if target["status"] != "APPROVED":
-            return False, f"Status petani masih {target['status']}, setujui terlebih dahulu."
+            return False, "Data petani tidak ditemukan."
+        self._update_row_by_id(farmer_id, {"status": "REVOKED", "merkle_proof": []})
+        new_root, _ = self.bangun_merkle_tree(simpan_proof_ke_db=True)
+        target["status"] = "REVOKED"
+        return True, {"petani": target, "new_root": new_root, "total_kuota_kg": self.total_kuota_disetujui()}
 
-        self._update_row_by_id(target["id"], {"kuota_awal_kg": int(kuota_baru_kg)})
-        self.bangun_merkle_tree(simpan_proof_ke_db=True)
-        target["kuota_awal_kg"] = int(kuota_baru_kg)
-        return True, target
-
-    def rebuild_dari_onchain_state(self, onchain_state: dict) -> int:
-        """Memulihkan seluruh database petani off-chain dari hasil replay state blockchain."""
-        registry = onchain_state.get("petani_registry", {})
-        records = []
-        for pub, reg in registry.items():
-            records.append(
-                {
-                    "id": str(uuid.uuid5(uuid.NAMESPACE_DNS, pub)),
-                    "nik_hash": reg["nik_hash"],
-                    "kk_hash": reg["kk_hash"],
-                    "nama": reg["nama"],
-                    "id_lahan": reg["id_lahan"],
-                    "wilayah_kode": reg["wilayah_kode"],
-                    "pub_key": reg["pub_key"],
-                    "face_code": reg.get("face_code", ""),
-                    "kuota_awal_kg": int(reg.get("kuota_awal_kg", 100)),
-                    "merkle_proof": [],
-                    "status": reg.get("status", "PENDING"),
-                    "created_at": reg.get("created_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                }
-            )
-
-        if self.use_supabase:
-            self._sb_request("DELETE", "?id=neq.00000000-0000-0000-0000-000000000000")
-            for rec in records:
-                self._sb_request("POST", body=rec)
-        else:
-            with sqlite3.connect(self.sqlite_path) as conn:
-                conn.execute("DELETE FROM farmers")
-                for rec in records:
-                    conn.execute(
-                        """
-                        INSERT INTO farmers (id, nik_hash, kk_hash, nama, id_lahan, wilayah_kode, pub_key, face_code, kuota_awal_kg, merkle_proof, status, created_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            rec["id"], rec["nik_hash"], rec["kk_hash"], rec["nama"],
-                            rec["id_lahan"], rec["wilayah_kode"], rec["pub_key"],
-                            rec["face_code"], rec["kuota_awal_kg"], "[]",
-                            rec["status"], rec["created_at"],
-                        ),
-                    )
-                conn.commit()
-
-        self.bangun_merkle_tree(simpan_proof_ke_db=True)
-        return len(records)
-
-    def terbitkan_tiket_oracle_biometrik(
+    def verifikasi_biometrik_oracle(
         self,
         nik: str,
         live_face_code: str,
-        kios_id: str,
-        kios_priv_hex: str,
         onchain_merkle_root: str = "",
         challenge_token: str = "",
         liveness_ok: bool = True,
-        client_timestamp: float | None = None,
     ) -> tuple[bool, dict | str]:
-        if not kios_priv_hex:
-            return False, "KIOS_PRIV_KEY / ORACLE_PRIV_KEY belum dikonfigurasi pada terminal kios ini."
-
+        """Layanan API Oracle off-chain untuk Kios (Kios tidak perlu akses langsung ke Supabase)."""
         if challenge_token:
             ok_chal, err_chal = self.challenges.consume_and_verify(challenge_token, liveness_ok)
             if not ok_chal:
@@ -550,19 +484,16 @@ class OffChainDatabase:
         if not petani:
             return False, "Petani tidak ditemukan di database e-RDKK."
         if petani["status"] == "PENDING":
-            return False, "Akun petani masih berstatus PENDING (menunggu persetujuan Dinas Pertanian)."
+            return False, "Akun petani masih berstatus PENDING (menunggu verifikasi Dinas Pertanian)."
         if petani["status"] != "APPROVED":
             return False, f"Akun petani berstatus {petani['status']} dan tidak berhak menebus subsidi."
-
-        if petani["face_code"].startswith("FACEVEC1:") and live_face_code.startswith("FACEEMB1:"):
-            return False, "Data wajah akun ini masih format lama (FACEVEC1). Daftarkan petani baru dengan AI 128-D."
 
         lolos_wajah, skor, dist = verifikasi_kecocokan_wajah(petani["face_code"], live_face_code)
         if not lolos_wajah:
             return (
                 False,
                 f"Verifikasi biometrik wajah GAGAL: wajah tidak cocok dengan pemilik NIK "
-                f"(jarak vektor: {dist:.3f}, batas maksimal: {FACE_MAX_DISTANCE:.3f}).",
+                f"(jarak vektor: {dist:.3f}, batas: {FACE_MAX_DISTANCE:.3f}).",
             )
 
         live_emb = decode_face_embedding(live_face_code)
@@ -576,33 +507,22 @@ class OffChainDatabase:
                 if other_emb is not None:
                     other_dist = math.sqrt(sum((a - b) ** 2 for a, b in zip(live_emb, other_emb)))
                     if other_dist + 0.02 < dist:
-                        return (
-                            False,
-                            f"Verifikasi biometrik DITOLAK: wajah lebih cocok ke akun penerima lain "
-                            f"(jarak ke akun target: {dist:.3f}, jarak ke akun lain: {other_dist:.3f}).",
-                        )
+                        return False, "Verifikasi biometrik DITOLAK: wajah lebih cocok ke akun penerima lain."
 
         db_root, proofs = self.bangun_merkle_tree(simpan_proof_ke_db=True)
-        merkle_root = onchain_merkle_root or db_root
         if onchain_merkle_root and onchain_merkle_root != db_root:
-            return False, "Merkle Root database belum sinkron dengan Blockchain. Minta Dinas Pertanian melakukan sinkronisasi."
+            return False, "Merkle Root off-chain belum di-anchor ke Blockchain oleh Dinas Pertanian."
 
         pub_hex = petani["pub_key"]
-        proof = proofs.get(pub_hex, petani.get("merkle_proof", []))
-        ts = float(client_timestamp) if client_timestamp else time.time()
-        expires_at = ts + 90.0
-
-        kios_priv = load_private_key_from_hex(kios_priv_hex)
-        oracle_str = f"ORACLE_OK:{pub_hex}:{kios_id}:{merkle_root}:{ts}:{expires_at}"
-        oracle_sig = sign_data_ecc(kios_priv, oracle_str)
-        del kios_priv
-
         return True, {
-            "petani": petani,
-            "merkle_proof": proof,
-            "timestamp": ts,
-            "oracle_expires_at": expires_at,
-            "oracle_signature": oracle_sig,
+            "pub_key": pub_hex,
+            "nama": petani["nama"],
+            "id_lahan": petani["id_lahan"],
+            "wilayah_kode": petani["wilayah_kode"],
+            "luas_lahan_m2": petani["luas_lahan_m2"],
+            "komoditas": petani["komoditas"],
+            "kuota_awal_kg": petani["kuota_awal_kg"],
+            "merkle_proof": proofs.get(pub_hex, petani.get("merkle_proof", [])),
             "similarity_pct": round(skor * 100, 1),
             "distance": round(dist, 4),
         }
